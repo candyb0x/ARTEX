@@ -115,6 +115,7 @@ func mainAgentSystem(goal, dataDir, _ string) string {
 // target-only Guard) sees every tool call; may be nil.
 func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.AssetStore, ts *db.ExplorationStore, goal, message string, hooks harness.HookRunner, emit func(db.Activity), notify, resume func(), notifyGoal func([]string), notifyHint func(string, []string)) (string, error) {
 	tsx := NewToolSet(ts, "human")
+	tsx.authProtected = authVaultFrom(ctx) != nil
 	tsx.SetFindingRecorder(m.findingRecorder)
 	if as != nil {
 		tsx.SetAssetStore(as, as.Companies())
@@ -182,16 +183,7 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		opts.SessionID = fmt.Sprintf("exp%d-main-s%d", ts.ID(), mainSeg)
 	}
 	ctx = transcript.WithSessionID(ctx, opts.SessionID)
-	if m.tx != nil { // persist raw human↔AI conversation; one accumulating file per segment
-		opts.Transcript = m.tx
-	}
-	// experimental feature: when enabled, noa takes over context compression (archive centralized under <workDir>/noa/<SessionID>, persistent).
-	// the session id follows the same rule as the transcript (segment-aware), keeping archive and resume aligned.
-	noaSession := fmt.Sprintf("exp%d-main", ts.ID())
-	if mainSeg > 0 {
-		noaSession = fmt.Sprintf("exp%d-main-s%d", ts.ID(), mainSeg)
-	}
-	enableNoa(&opts, m.noaEnabledFn, m.workDir, noaSession, noaWarn(noaSession))
+	configureSessionHistory(ctx, &opts, m.tx, m.noaEnabledFn, m.workDir, opts.SessionID)
 	ctx = attachSideCapture(ctx, &opts)
 	s := newSession(opts)
 	defer s.Close()
@@ -199,7 +191,7 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 	// across turns (each Chat is a fresh session; without this it can't see earlier
 	// messages). First turn: no file yet → Resume loads nothing and proceeds.
 	// A corrupt or unreadable transcript stops the turn before any model or tool call.
-	if m.tx != nil {
+	if opts.Transcript != nil {
 		if err := resumeSession(s, opts.SessionID); err != nil {
 			return "", err
 		}

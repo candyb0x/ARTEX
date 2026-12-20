@@ -16,6 +16,7 @@ import {
   useSensor,
   useSensors,
 } from "@dnd-kit/core";
+import { useQuery } from "@tanstack/react-query";
 import {
   ArchiveIcon,
   ArrowDownIcon,
@@ -123,10 +124,12 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { useQueryState } from "@/hooks/use-query-state";
 import { intlLocale, t } from "@/i18n";
 import { api } from "@/lib/api";
+import { vaultProtected } from "@/lib/auth-vault";
 import { COVERAGE_PROFILES } from "@/lib/coverage-frontier";
 import { formatBytes, formatTokens } from "@/lib/format";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { setVisibleInterval } from "@/lib/polling";
+import { queryKeys } from "@/lib/query/keys";
 import { type SortDirection, useStoredSortPreference } from "@/lib/sort-preference";
 import type {
   Company,
@@ -3182,6 +3185,19 @@ function CreateTaskSheet({
 }) {
   const [state, dispatch] = React.useReducer(createTaskSheetReducer, initialCreateTaskSheetState);
   const { open, form } = state;
+  const protection = useQuery({
+    queryKey: queryKeys.authVaultProtection(),
+    queryFn: ({ signal }) => vaultProtected(signal),
+    enabled: open,
+    refetchOnWindowFocus: true,
+    gcTime: 0,
+  });
+  const allowCredentials = protection.isSuccess && !protection.data && !protection.isFetching;
+  React.useEffect(() => {
+    if (protection.data && form.credentials.length) {
+      dispatch({ type: "formFieldChanged", patch: { credentials: [] } });
+    }
+  }, [protection.data, form.credentials.length]);
   const {
     name,
     categoryID,
@@ -3283,7 +3299,7 @@ function CreateTaskSheet({
         interceptRules: interceptRules
           .map((r) => ({ ...r, pattern: r.pattern.trim() }))
           .filter((r) => r.pattern !== ""),
-        credentials: credentials
+        credentials: (allowCredentials ? credentials : [])
           .map((c) => ({
             domain: c.domain.trim(),
             username: c.username.trim(),
@@ -3487,69 +3503,84 @@ function CreateTaskSheet({
                 )}
               </FieldDescription>
             </Field>
-            <Field>
-              <FieldLabel htmlFor="task-credentials">{t("Test accounts (optional)")}</FieldLabel>
-              <div className="grid gap-2">
-                {credentials.map((c, i) => (
-                  <div key={i} className="grid gap-2 sm:grid-cols-[1fr_1fr_1fr_auto]">
-                    <Input
-                      placeholder={t("domain (e.g. target.example.com)")}
-                      value={c.domain}
-                      onChange={(e) =>
-                        dispatch({ type: "credentialChanged", index: i, patch: { domain: e.target.value } })
-                      }
-                    />
-                    <Input
-                      placeholder={t("email or username")}
-                      value={c.username}
-                      onChange={(e) =>
-                        dispatch({ type: "credentialChanged", index: i, patch: { username: e.target.value } })
-                      }
-                    />
-                    <Input
-                      type="password"
-                      autoComplete="new-password"
-                      placeholder={t("password (empty = agent generates)")}
-                      value={c.password}
-                      onChange={(e) =>
-                        dispatch({ type: "credentialChanged", index: i, patch: { password: e.target.value } })
-                      }
-                    />
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon"
-                      aria-label={t("Remove account")}
-                      onClick={() => dispatch({ type: "credentialRemoved", index: i })}
-                    >
-                      <TrashIcon />
-                    </Button>
-                    <Input
-                      className="sm:col-span-4"
-                      placeholder={t("note (optional, e.g. program alias account)")}
-                      value={c.note ?? ""}
-                      onChange={(e) =>
-                        dispatch({ type: "credentialChanged", index: i, patch: { note: e.target.value } })
-                      }
-                    />
-                  </div>
-                ))}
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  className="w-fit"
-                  onClick={() => dispatch({ type: "credentialAdded" })}
-                >
-                  <PlusIcon className="size-4" /> {t("Add account")}
-                </Button>
-              </div>
+            {allowCredentials && (
+              <Field>
+                <FieldLabel htmlFor="task-credentials">{t("Test accounts (optional)")}</FieldLabel>
+                <div className="grid gap-2">
+                  {credentials.map((c, i) => (
+                    <div key={i} className="grid gap-2 sm:grid-cols-[1fr_1fr_1fr_auto]">
+                      <Input
+                        placeholder={t("domain (e.g. target.example.com)")}
+                        value={c.domain}
+                        onChange={(e) =>
+                          dispatch({ type: "credentialChanged", index: i, patch: { domain: e.target.value } })
+                        }
+                      />
+                      <Input
+                        placeholder={t("email or username")}
+                        value={c.username}
+                        onChange={(e) =>
+                          dispatch({ type: "credentialChanged", index: i, patch: { username: e.target.value } })
+                        }
+                      />
+                      <Input
+                        type="password"
+                        autoComplete="new-password"
+                        placeholder={t("password (empty = agent generates)")}
+                        value={c.password}
+                        onChange={(e) =>
+                          dispatch({ type: "credentialChanged", index: i, patch: { password: e.target.value } })
+                        }
+                      />
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon"
+                        aria-label={t("Remove account")}
+                        onClick={() => dispatch({ type: "credentialRemoved", index: i })}
+                      >
+                        <TrashIcon />
+                      </Button>
+                      <Input
+                        className="sm:col-span-4"
+                        placeholder={t("note (optional, e.g. program alias account)")}
+                        value={c.note ?? ""}
+                        onChange={(e) =>
+                          dispatch({ type: "credentialChanged", index: i, patch: { note: e.target.value } })
+                        }
+                      />
+                    </div>
+                  ))}
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="w-fit"
+                    onClick={() => dispatch({ type: "credentialAdded" })}
+                  >
+                    <PlusIcon className="size-4" /> {t("Add account")}
+                  </Button>
+                </div>
+                <FieldDescription>
+                  {t(
+                    "Test accounts reused by the agent for authenticated testing. Leave the password empty to have the agent register that account itself and record the password it chose. Use dedicated test accounts only — anything declared here is sent to the configured LLM provider during the task.",
+                  )}
+                </FieldDescription>
+              </Field>
+            )}
+            {protection.isSuccess && protection.data && (
               <FieldDescription>
-                {t(
-                  "Test accounts reused by the agent for authenticated testing. Leave the password empty to have the agent register that account itself and record the password it chose. Use dedicated test accounts only — anything declared here is sent to the configured LLM provider during the task.",
-                )}
+                {t("Test accounts are disabled. After creating the task, open Credentials to check session access.")}
               </FieldDescription>
-            </Field>
+            )}
+            {protection.isError && (
+              <FieldDescription>
+                {t("Could not load the session vault.")}{" "}
+                <Button size="sm" variant="outline" onClick={() => void protection.refetch()}>
+                  {t("Retry")}
+                </Button>
+              </FieldDescription>
+            )}
 
             {/* Advanced parameters are collapsed by default: timeout/heartbeat/first intent; they take space only when expanded, keeping the common path clean. */}
             <Collapsible>
@@ -3727,7 +3758,10 @@ function CreateTaskSheet({
           <SheetClose asChild>
             <Button variant="outline">{t("Cancel")}</Button>
           </SheetClose>
-          <Button onClick={createTask} disabled={creating || uploading}>
+          <Button
+            onClick={createTask}
+            disabled={creating || uploading || (!allowCredentials && credentials.length > 0)}
+          >
             {creating && <Spinner data-icon="inline-start" />}
             {creating ? t("Creating") : t("Create")}
           </Button>

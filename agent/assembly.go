@@ -88,6 +88,9 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 	}
 	// Tool RAG (off by default): lexical projection of the bound list; only removes.
 	out = applyToolRAG(ctx, agentKey, out, def.Deferred, bm25Score)
+	// A host resolver may have added legacy credential or evidence readers.
+	// Enforce the protected context after resolution, before deriving guidance.
+	out = authVaultTools(ctx, agentKey, out)
 	out, def.FindingGuidance = findingWorkflowTools(agentKey, out)
 	def.DNSLogGuidance = dnslogGuidance
 	for i, t := range out {

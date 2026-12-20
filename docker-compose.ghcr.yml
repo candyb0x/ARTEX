@@ -84,6 +84,8 @@ services:
       # first start).
       ARTEX_SECRET_KEY: ${ARTEX_SECRET_KEY:-}
       ARTEX_TRUSTED_PROXIES: ${ARTEX_TRUSTED_PROXIES:-}
+      ARTEX_AUTH_VAULT: ${ARTEX_AUTH_VAULT:-}
+      ARTEX_AUTH_VAULT_ADMINS: ${ARTEX_AUTH_VAULT_ADMINS:-}
       # Untrusted-output boundary: on by default (empty = on); set 0 to disable.
       ARTEX_UNTRUSTED_BOUNDARY: ${ARTEX_UNTRUSTED_BOUNDARY:-}
       ARTEX_UPDATE_CHECK: ${ARTEX_UPDATE_CHECK:-}

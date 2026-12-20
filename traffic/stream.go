@@ -138,6 +138,10 @@ func (s *sink) stream(f *mproxy.Flow) *streamState {
 // startStream registers the flow before recording its exchange, so a message
 // hook racing the start waits on st.mu instead of being dropped.
 func (s *sink) startStream(f *mproxy.Flow, kind string) {
+	if s.t.ProtectedMode() {
+		s.t.forgetFlowTask(f)
+		return
+	}
 	st := &streamState{kind: kind}
 	st.mu.Lock()
 	defer st.mu.Unlock()

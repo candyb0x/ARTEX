@@ -47,6 +47,9 @@ func (t *Traffic) ExchangeExists(ctx context.Context, id string) (bool, error) {
 }
 
 func (t *Traffic) ReadEvidence(ctx context.Context, ids []string, consume func(EvidenceExchange) error) error {
+	if t.ProtectedMode() {
+		return ErrProtectedMode
+	}
 	if t == nil {
 		return errors.New("traffic recording store unavailable")
 	}

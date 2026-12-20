@@ -3,6 +3,8 @@ package server
 import (
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -49,8 +51,18 @@ func TestSSEBearerPreflight(t *testing.T) {
 	if got := w.Header().Get("Access-Control-Allow-Origin"); got != "http://example.com" {
 		t.Fatalf("same-origin ACAO=%q, want http://example.com", got)
 	}
-	if got := w.Header().Get("Access-Control-Allow-Headers"); got != "Content-Type, Authorization, Last-Event-ID" {
-		t.Fatalf("SSE credential/cursor headers not allowed: %q", got)
+	// The shared allowlist covers SSE and conditional vault writes. Header
+	// order and casing are immaterial, but unexpected permissions should fail.
+	var got []string
+	for _, value := range w.Header().Values("Access-Control-Allow-Headers") {
+		for name := range strings.SplitSeq(value, ",") {
+			got = append(got, strings.ToLower(strings.TrimSpace(name)))
+		}
+	}
+	slices.Sort(got)
+	want := []string{"authorization", "content-type", "idempotency-key", "if-match", "last-event-id"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("Access-Control-Allow-Headers = %q, want %q", got, want)
 	}
 
 	// Cross-origin preflight must NOT receive ACAO or Allow-Headers (interacts with #633).

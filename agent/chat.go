@@ -281,18 +281,14 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	// with or without persistence; Norma only puts it on ctx when it writes a transcript.
 	opts.SessionID = sessionID
 	ctx = transcript.WithSessionID(ctx, opts.SessionID)
-	if c.tx != nil { // persist raw human↔AI conversation; one accumulating file per thread
-		opts.Transcript = c.tx
-	}
-	// experimental feature: when enabled, noa takes over context compression (archive centralized under <workDir>/noa/<SessionID>, persistent).
-	enableNoa(&opts, c.noaEnabledFn, c.workDir, "chat-"+sessionID, noaWarn("chat-"+sessionID))
+	configureSessionHistory(ctx, &opts, c.tx, c.noaEnabledFn, c.workDir, "chat-"+sessionID)
 	ctx = attachSideCapture(ctx, &opts)
 	s := newSession(opts)
 	defer s.Close()
 	// reload prior conversation so the agent has context across turns (each Chat is
 	// a fresh session). First turn: no file yet → Resume loads nothing and proceeds.
 	// A corrupt or unreadable transcript stops the turn before any model or tool call.
-	if c.tx != nil {
+	if opts.Transcript != nil {
 		if err := resumeSession(s, opts.SessionID); err != nil {
 			return "", err
 		}

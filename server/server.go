@@ -312,7 +312,10 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 			}
 			return a.TaskTimeoutWrapupMaxTurns, true
 		})
-		if s.sharedBrowserOn {
+		if m.vault != nil {
+			go m.vault.run(s.ctx)
+		}
+		if s.sharedBrowserOn && !m.vault.protectsInstance() {
 			s.browser = newSharedBrowser(ctx, sharedBrowserConfig{
 				ProfileDir:          filepath.Join(m.dir, sharedBrowserProfileDir),
 				Priv:                s.execPriv,
@@ -332,7 +335,9 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 			log.Printf("[retester] seed: %v", err)
 		}
 		go s.evidenceStore().RunGC(s.ctx)
-		go s.runTrafficRetention(s.ctx)
+		if !m.vault.protectsInstance() {
+			go s.runTrafficRetention(s.ctx)
+		}
 		s.seedPythonInterpreter()     // custom script tool: detect the python interpreter at boot and store it (only when empty)
 		go newScheduler(s).Run(s.ctx) // P3 trigger scheduling (scheduled/finding/goal events), custom agents only
 		// Vulnerability IM push delivery engine. Sits beside the Scheduler but independent: push latency demands (3s)
@@ -867,6 +872,7 @@ func (s *Server) chatAgentRef() *agent.ChatAgent {
 // apiRoutes builds the /api/ mux with every API route and its permission.
 func (s *Server) apiRoutes() *apiMux {
 	mux := newAPIMux()
+	s.registerVault(mux)
 	s.registerSideRoutes(mux)
 	s.registerSharedBrowserRoutes(mux)
 
@@ -2020,6 +2026,10 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	var req createTaskReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, "bad json: "+err.Error())
+		return
+	}
+	if s.m != nil && s.m.vault.protectsInstance() && len(req.Credentials) > 0 {
+		writeErr(w, 400, "static accounts unavailable in protected mode")
 		return
 	}
 	if strings.TrimSpace(req.Description) == "" {
@@ -4917,6 +4927,7 @@ func (s *Server) startTaskChat(t *Task, turn taskChatTurn) (mode, reply string, 
 			})
 			gctx = intercept.WithTargetScope(gctx, t.targetScope(intercept.DefaultTargetWaitBound))
 			gctx = s.engine.withTaskSandbox(gctx, t.ID)
+			gctx = s.m.withVault(gctx, "", "")
 			s.engine.BeginLLMCall(t.ID)
 			out, err := ma.Chat(gctx, maTaskID, mainSeg, s.m.Assets(), t.Store, t.Goal, agentMsg, t.TargetGuard.Hooks(), emit, t.Notify, resume, t.NotifyGoal, t.NotifyHint)
 			s.engine.EndLLMCall(t.ID)
@@ -5100,7 +5111,7 @@ func cors(next http.Handler) http.Handler {
 		if allowed {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, Last-Event-ID")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, Last-Event-ID, Idempotency-Key, If-Match")
 			if r.Method == http.MethodOptions {
 				w.WriteHeader(204)
 				return

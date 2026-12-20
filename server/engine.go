@@ -1073,6 +1073,7 @@ func (e *Engine) plannerGateContext(ctx context.Context, t *Task, wait time.Dura
 		e.emitActivity(t, a)
 	}
 	ctx = intercept.WithTaskContext(ctx, t.ID, "planner", emit)
+	ctx = e.m.withVault(ctx, t.ID, "")
 	if sg := e.statefulGuardForTask(); sg != nil {
 		ctx = intercept.WithStatefulGuard(ctx, sg)
 	}
@@ -1552,6 +1553,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	workCtx = intercept.WithTaskContext(workCtx, t.ID, label, taskEmit)
 	workCtx = intercept.WithTargetScope(workCtx, t.targetScope(intercept.DefaultTargetWaitBound))
 	workCtx = e.withTaskSandbox(workCtx, t.ID)
+	workCtx = e.m.withVault(workCtx, t.ID, token)
 	if sg := e.statefulGuardForTask(); sg != nil {
 		workCtx = intercept.WithStatefulGuard(workCtx, sg)
 		workCtx = intercept.WithStatefulActor(workCtx, t.ID, iid)

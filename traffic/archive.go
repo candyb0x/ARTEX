@@ -57,6 +57,9 @@ type ArchiveExchange struct {
 // lock while reading SQLite and blobs, so each body and its index row come from
 // one consistent point in time.
 func (t *Traffic) ExportHosts(hosts []string, dir string) (int64, error) {
+	if t.ProtectedMode() {
+		return 0, ErrProtectedMode
+	}
 	if t == nil || len(hosts) == 0 {
 		return 0, nil
 	}
@@ -194,6 +197,9 @@ func splitLegacyArchiveHTTP(raw []byte) (string, []byte) {
 // outcome='applied', rule_snapshot=NULL) so RewriteInfo and the rewritten list
 // filter return the same provenance without inventing a rule snapshot.
 func (t *Traffic) ImportArchive(dir string) (int64, error) {
+	if t.ProtectedMode() {
+		return 0, ErrProtectedMode
+	}
 	if t == nil {
 		return 0, nil
 	}

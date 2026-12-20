@@ -200,6 +200,9 @@ type HARExportMeta struct {
 // traffic never passes through capture rewrite rules and never gains
 // exchange_rewrites rows.
 func (t *Traffic) ImportHAR(raw []byte, opts HARImportOptions) (HARImportResult, error) {
+	if t.ProtectedMode() {
+		return HARImportResult{}, ErrProtectedMode
+	}
 	if t == nil {
 		return HARImportResult{}, errors.New("traffic store is not available")
 	}
@@ -674,6 +677,9 @@ VALUES(?,?,?,?,?,?,?)`,
 // JSON size). Truncation is reported in both HARExportMeta and the HAR 1.2
 // custom fields _truncated / _truncatedReason / _totalMatched.
 func (t *Traffic) ExportHAR(f PageQuery, opts HARExportOptions) (HAR, HARExportMeta, error) {
+	if t.ProtectedMode() {
+		return HAR{}, HARExportMeta{}, ErrProtectedMode
+	}
 	if t == nil {
 		return HAR{}, HARExportMeta{}, errors.New("traffic store is not available")
 	}

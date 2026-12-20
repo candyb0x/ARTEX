@@ -158,6 +158,7 @@ type ToolSet struct {
 	strictGateConstant  *bool
 	worker              string
 	taskID              int64 // PG tasks.id; 0 when unknown (tests / orchestrator cross-task reads)
+	authProtected       bool  // sticky even if a later call loses the run context
 	// coverageDisabled mirrors tasks.coverage_enabled=false. Stored inverted so the
 	// zero value (all existing ToolSet constructions) means ENABLED — matching the
 	// DB default (true). When true: graphOverviewData drops the coverage block, the
@@ -565,6 +566,10 @@ func (t *ToolSet) overviewTaskFields(ctx context.Context) map[string]any {
 		if len(task) > 0 {
 			out["task"] = task
 		}
+	}
+	if t.authProtected || authVaultFrom(ctx) != nil {
+		t.addAuthSessionOverview(ctx, out)
+		return out
 	}
 	// Task credentials (#3): test accounts for this target, user-declared (e.g. a
 	// program alias) plus accounts recorded by earlier runs. Surfaced every round so

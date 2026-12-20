@@ -32,6 +32,9 @@ type ExternalExchange struct {
 // indistinguishable from proxy-captured ones on the Traffic page and in
 // full-text search.
 func (t *Traffic) RecordExternal(e ExternalExchange) error {
+	if t.ProtectedMode() {
+		return ErrProtectedMode
+	}
 	u, err := url.Parse(e.URL)
 	if err != nil || u.Host == "" {
 		return fmt.Errorf("invalid url %q", e.URL)

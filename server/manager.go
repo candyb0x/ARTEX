@@ -275,6 +275,7 @@ type DeleteTaskResult struct {
 // Manager owns the PostgreSQL data source (asset graph + every task's exploration
 // graph + config) and the in-memory set of task handles.
 type Manager struct {
+	vault       *vaultService
 	dir         string
 	pg          *pgdb.DB
 	assets      *pgdb.AssetStore
@@ -530,6 +531,11 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg),
 		taskUserAgents: cfg.TaskUserAgents,
 	}
+	m.vault, err = openVault(pg)
+	if err != nil {
+		_ = pg.Close()
+		return nil, err
+	}
 	// Load the global egress proxy before starting listeners so a read error
 	// fails closed instead of silently serving direct egress.
 	if err := m.loadGlobalProxy(pg); err != nil {
@@ -547,10 +553,14 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	// device endpoints), never for direct panel connections or task_scope.
 	m.interceptor.SetWorkerCommandExemptions(m.workerCommandGateEndpoints)
 	if proxyAddr != "" {
-		tr, err := traffic.Open(filepath.Join(dir, "traffic"), proxyAddr)
+		openTraffic, folder := traffic.Open, "traffic"
+		if m.vault.protectsInstance() {
+			openTraffic, folder = traffic.OpenProtected, "protected-traffic"
+		}
+		tr, err := openTraffic(filepath.Join(dir, folder), proxyAddr)
 		if err != nil {
 			log.Printf("[traffic] disabled: %v", err)
-		} else {
+		} else if !m.vault.protectsInstance() {
 			err = tr.RecoverHostDeleteStages(func(_ int64, taskID int64) (bool, error) {
 				if taskID <= 0 {
 					return false, errors.New("archived traffic staging log is missing the task ID")
@@ -571,8 +581,12 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		}
 		if tr != nil {
 			m.traffic = tr
-			m.reloadRewriteRules() // in place before the proxy accepts a connection
-			m.reloadTamperHooks()  // opt-in behind ARTEX_TAMPER_HOOKS_ENABLED=1
+			if m.vault.protectsInstance() {
+				tr.SetProtectedObserver(m.vault.observe)
+			} else {
+				m.reloadRewriteRules()
+				m.reloadTamperHooks()
+			}
 			if err := m.traffic.SetUpstreamProxy(m.globalProxy); err != nil {
 				// Neither the stored value nor err (which quotes it) is logged: both
 				// can carry the proxy credentials.
@@ -684,6 +698,9 @@ func (m *Manager) SetTrafficEnabled(on bool) error {
 // (off by default; settings.llm_record). The recorder consults this per call, so the
 // toggle takes effect immediately without rebuilding agents.
 func (m *Manager) LLMRecordEnabled() bool {
+	if m.vault.protectsInstance() {
+		return false
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.llmRecOn
@@ -692,6 +709,9 @@ func (m *Manager) LLMRecordEnabled() bool {
 // SetLLMRecordEnabled persists and applies the LLM-record toggle. Effective at
 // once — no applyLLM needed, since the recorder reads the flag on every call.
 func (m *Manager) SetLLMRecordEnabled(on bool) error {
+	if on && m.vault.protectsInstance() {
+		return errors.New("recording unavailable in protected mode")
+	}
 	if err := m.pg.SetBool(settingLLMRecord, on); err != nil {
 		return err
 	}
@@ -969,6 +989,9 @@ func encodeJSON(v any) json.RawMessage {
 // traffic tools, gated by the global capture switch: empty when capture is off, so
 // no agent gets traffic_search/traffic_get regardless of binding.
 func (m *Manager) HostTools() []actool.CoreTool {
+	if m.vault.protectsInstance() {
+		return nil
+	}
 	if m.traffic == nil || !m.TrafficEnabled() {
 		return nil
 	}
@@ -1948,7 +1971,7 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 
 	var trafficStage *traffic.HostDeleteStage
 	var prepare func(pgdb.TaskDeletePreparation) error
-	if opts.DeleteTraffic && m.traffic != nil {
+	if opts.DeleteTraffic && m.traffic != nil && !m.vault.protectsInstance() {
 		prepare = func(p pgdb.TaskDeletePreparation) error {
 			if len(p.TrafficHosts) == 0 {
 				return nil

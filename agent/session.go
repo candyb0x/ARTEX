@@ -1,12 +1,26 @@
 package agent
 
 import (
+	"context"
 	"fmt"
 	"strings"
 
 	"github.com/Autumn-27/norma/agentcore"
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/Autumn-27/norma/transcript"
 )
+
+// Protected runs cannot resume pre-protection conversations (which can include
+// passwords or raw traffic) or write new transcripts or compression archives.
+// SessionID remains available for accounting independently of persistence.
+func configureSessionHistory(ctx context.Context, opts *agentcore.Options, store *transcript.Store, noaEnabled func() bool, dir, id string) {
+	if authVaultFrom(ctx) != nil {
+		opts.Transcript = nil
+		return
+	}
+	opts.Transcript = store
+	enableNoa(opts, noaEnabled, dir, id, noaWarn(id))
+}
 
 // newSession builds every Norma session ARTEX runs. Norma's background-task
 // tools (Monitor, TaskOutput, TaskStop, TaskList) start commands in the panel

@@ -120,6 +120,9 @@ func writeBlobAtomic(blobDir, blobPath, hash string, data []byte) error {
 // registers any spilled directional blobs in blob_refs. It never writes to the
 // HTTP exchanges table.
 func (t *Traffic) RecordRawTCPStream(rec RawTCPCapture, previewBytes int) (string, error) {
+	if t.ProtectedMode() {
+		return "", ErrProtectedMode
+	}
 	if t == nil || t.db == nil {
 		return "", fmt.Errorf("traffic store unavailable")
 	}

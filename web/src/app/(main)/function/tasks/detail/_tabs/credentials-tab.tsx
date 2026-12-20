@@ -2,6 +2,7 @@
 
 import * as React from "react";
 
+import { useQuery } from "@tanstack/react-query";
 import { PlusIcon, TrashIcon } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
@@ -12,14 +13,50 @@ import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
+import { taskVault, vaultProtected } from "@/lib/auth-vault";
 import { setVisibleInterval } from "@/lib/polling";
+import { POLL } from "@/lib/query/client";
+import { queryKeys } from "@/lib/query/keys";
 
 import { credentialsTabReducer, initialCredentialsTabState } from "../_state/credentials-tab.reducer";
+import { AuthSessionsPanel, VaultError } from "./auth-sessions-panel";
+
+export function CredentialsTab({ taskId }: { taskId: string }) {
+  const vault = useQuery({
+    queryKey: queryKeys.authVault(taskId),
+    queryFn: ({ signal }) => taskVault(taskId, signal),
+    refetchInterval: (q) => (q.state.data === null ? false : 15000),
+    gcTime: 0,
+    ...POLL,
+  });
+  // An ACL denial for the simulator must not hide unrelated test accounts.
+  // Never fall back on a failed or ambiguous protection check.
+  const protection = useQuery({
+    queryKey: queryKeys.authVaultProtection(),
+    queryFn: ({ signal }) => vaultProtected(signal),
+    enabled: vault.isError,
+    gcTime: 0,
+  });
+  if (vault.isError)
+    return protection.isSuccess && protection.data === false && !protection.isFetching ? (
+      <TestAccounts key={taskId} taskId={taskId} />
+    ) : (
+      <VaultError retry={() => void Promise.all([vault.refetch(), protection.refetch()])} />
+    );
+  if (vault.isPending) return <Skeleton className="h-24 w-full" />;
+  if (!vault.data) return <TestAccounts key={taskId} taskId={taskId} />;
+  return (
+    <div className="grid gap-4">
+      {vault.data.protected === false && <TestAccounts key={taskId} taskId={taskId} />}
+      <AuthSessionsPanel key={`sessions-${taskId}`} taskId={taskId} vault={vault.data} />
+    </div>
+  );
+}
 
 // Credentials tab (#3): the task's test accounts — user-declared (program alias
 // accounts) and agent-recorded (accounts the workers registered themselves).
 // Passwords are masked server-side and never sent to the browser.
-export function CredentialsTab({ taskId }: { taskId: string }) {
+function TestAccounts({ taskId }: { taskId: string }) {
   const [state, dispatch] = React.useReducer(credentialsTabReducer, initialCredentialsTabState);
   const { items, error, form } = state;
   const adding = state.requests.add.pending;
@@ -78,9 +115,8 @@ export function CredentialsTab({ taskId }: { taskId: string }) {
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
         {error ? <p className="text-destructive text-sm">{error}</p> : null}
-        {items === null ? (
-          <Skeleton className="h-24 w-full" />
-        ) : items.length === 0 ? (
+        {items === null && <Skeleton className="h-24 w-full" />}
+        {items?.length === 0 && (
           <Empty>
             <EmptyHeader>
               <EmptyTitle>{t("No test accounts")}</EmptyTitle>
@@ -91,11 +127,12 @@ export function CredentialsTab({ taskId }: { taskId: string }) {
               </EmptyDescription>
             </EmptyHeader>
           </Empty>
-        ) : (
+        )}
+        {items && items.length > 0 && (
           <div className="flex flex-col divide-y">
             {items.map((c) => (
               <div key={c.id} className="flex flex-wrap items-center gap-2 py-2.5">
-                <code className="text-sm font-medium">{c.domain}</code>
+                <code className="font-medium text-sm">{c.domain}</code>
                 <span className="text-muted-foreground text-sm">{c.username}</span>
                 <Badge variant={c.source === "agent" ? "secondary" : "outline"}>
                   {c.source === "agent" ? t("agent-recorded") : t("declared")}
@@ -114,7 +151,7 @@ export function CredentialsTab({ taskId }: { taskId: string }) {
                     <TrashIcon />
                   </Button>
                 </div>
-                {c.note ? <p className="text-muted-foreground w-full text-xs">{c.note}</p> : null}
+                {c.note ? <p className="w-full text-muted-foreground text-xs">{c.note}</p> : null}
               </div>
             ))}
           </div>

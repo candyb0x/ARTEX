@@ -62,6 +62,8 @@ func envelopeOverview() map[string]any {
 		"cold_digests":  []map[string]any{{"id": 8, "body": envDigest, "member_count": 3}},
 		"related_tasks": []map[string]any{{"source_task_id": 9, "recent_facts": []map[string]any{{"id": 10, "summary": envRelated}}}},
 		"coverage":      map[string]any{"pct": 40},
+
+		"task_auth_sessions": []map[string]any{{"session_key": "qa_reader", "synthetic": true}},
 	}
 }
 

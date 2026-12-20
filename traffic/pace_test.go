@@ -24,13 +24,18 @@ import (
 // with its sink and URL. extra addons run after the recording sink.
 func startProxy(t *testing.T, extra ...mproxy.Addon) (*Traffic, *sink, string) {
 	t.Helper()
+	return startProxyWith(t, Open, extra...)
+}
+
+func startProxyWith(t *testing.T, open func(dir, addr string) (*Traffic, error), extra ...mproxy.Addon) (*Traffic, *sink, string) {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	addr := ln.Addr().String()
 	ln.Close()
-	tr, err := Open(t.TempDir(), addr)
+	tr, err := open(t.TempDir(), addr)
 	if err != nil {
 		t.Fatal(err)
 	}

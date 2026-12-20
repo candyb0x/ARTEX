@@ -10,6 +10,9 @@ import (
 )
 
 func attachSideCapture(ctx context.Context, opts *agentcore.Options) context.Context {
+	if authVaultFrom(ctx) != nil {
+		return ctx // snapshots copy conversation and raw tool results
+	}
 	ri := RunInfoFrom(ctx)
 	p := sidequestion.Parent{TaskID: ri.TaskID, ExplorationID: ri.ExplorationID, IntentID: ri.IntentID}
 	if after, ok := strings.CutPrefix(ri.SessionID, "conv-"); ok {

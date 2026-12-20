@@ -648,6 +648,7 @@ func (w *Worker) ExecuteWithMessage(ctx context.Context, name string, taskID int
 
 func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, intent *db.Node, hooks harness.HookRunner, emit func(db.Activity), enr EnrichTrigger, notifyFinding func(int64, string), requestID, message string) (harness.TerminalReason, WriteCounts, error) {
 	tsx := NewToolSet(ts, name)
+	tsx.authProtected = authVaultFrom(ctx) != nil
 	if turboFromContext(ctx) && !gateConstantEnvExplicit() {
 		tsx.SetGateConstantStrict(false)
 	}
@@ -676,7 +677,8 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// low-value calls. The rest of the SDK default tools (Read/Write/Edit/LS/Bash/Sleep)
 	// are kept as usual.
 	base = append(base, defaultToolsExcept(w.workDir, "MultiEdit", "Glob", "Grep")...)
-	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID})
+	ctx, endRun := workerRunContext(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID})
+	defer endRun()
 	// Worker-only loop guards: the failure-loop guard pauses the intent for
 	// operator input after three identical deterministic tool failures (#894);
 	// the engine's settle path handles ErrFailLoopDetected for this run.
@@ -725,7 +727,14 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 			overview += brief
 		}
 	}
-	staticPart, dynamicTail := workerSystemParts(w.proxyAddr, w.proxyCACert, w.workDir, runDir)
+	promptCA := w.proxyCACert
+	if tsx.authProtected {
+		promptCA = "" // the legacy traffic tools are unavailable in protected runs
+	}
+	staticPart, dynamicTail := workerSystemParts(w.proxyAddr, promptCA, w.workDir, runDir)
+	if tsx.authProtected {
+		staticPart += authVaultNotice
+	}
 	dynamicTail += frameLessonsBlock(w.lessonsBlock)
 	if w.wantConstraints() {
 		dynamicTail += constraintBlock(ts) // inject the operation constraints (if any) into the system prompt; the worker strictly obeys them during execution
@@ -832,9 +841,6 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// with or without persistence; Norma only puts it on ctx when it writes a transcript.
 	opts.SessionID = WorkerSessionID(ts.ID(), intent.ID)
 	ctx = transcript.WithSessionID(ctx, opts.SessionID)
-	if w.tx != nil { // persist raw LLM conversation; one file per worked intent
-		opts.Transcript = w.tx
-	}
 	intentID := intent.ID
 	emitWrap := func(r db.Activity) {
 		if emit != nil {
@@ -855,9 +861,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		input += "\n\n" + limits
 	}
 
-	// Experimental: when on, noa takes over context compression (archives persist under <workDir>/noa/<SessionID>).
-	noaSession := WorkerSessionID(ts.ID(), intent.ID)
-	enableNoa(&opts, w.noaEnabledFn, w.workDir, noaSession, noaWarn(noaSession))
+	configureSessionHistory(ctx, &opts, w.tx, w.noaEnabledFn, w.workDir, opts.SessionID)
 	ctx = attachSideCapture(ctx, &opts)
 	s := newSession(opts)
 	defer s.Close() // release the session's background-task manager (temp dir + processes)
@@ -867,7 +871,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// session exists the worker continues from where it left off instead of
 	// restarting from scratch.
 	alreadyRecorded := false
-	if w.tx != nil {
+	if opts.Transcript != nil {
 		// A corrupt or unreadable transcript stops the run before any model or tool
 		// call. No terminal reason: the engine marks the intent blocked without the
 		// model_error reruns, which would only fail the same way again.

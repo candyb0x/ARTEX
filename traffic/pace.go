@@ -45,6 +45,13 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 	if f.Request.Method == http.MethodConnect || f.Request.URL == nil {
 		return
 	}
+	if s.t.ProtectedMode() {
+		if hasProtectedControlHeader(f.Request.Header) {
+			f.Response = &mproxy.Response{StatusCode: http.StatusBadRequest}
+			return
+		}
+		f.Stream = true
+	}
 	if s.t != nil {
 		s.t.rememberFlowTask(f)
 	}
@@ -52,7 +59,7 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 		f.UseSeparateClient = true
 	}
 	if _, marked := s.paced.Load(id); marked {
-		pace(f)
+		s.pace(f)
 	}
 }
 
@@ -103,7 +110,7 @@ func (s *sink) ClientDisconnected(c *mproxy.ClientConn) {
 
 // pace waits for the request's host under the current noise profile, bounded
 // by paceWaitMax and by the request's own context. Off returns at once.
-func pace(f *mproxy.Flow) {
+func (s *sink) pace(f *mproxy.Flow) {
 	ctx := context.Background()
 	if raw := f.Request.Raw(); raw != nil {
 		ctx = raw.Context()
@@ -112,6 +119,10 @@ func pace(f *mproxy.Flow) {
 	defer cancel()
 	host := egress.HostKey(f.Request.URL)
 	if err := egress.Wait(ctx, host); err != nil {
+		if s.t.ProtectedMode() {
+			slog.Warn("[traffic] protected proxy pacing interrupted")
+			return
+		}
 		slog.Warn("[traffic] pacing request stopped waiting, sending unpaced", "host", host, "err", err)
 	}
 }

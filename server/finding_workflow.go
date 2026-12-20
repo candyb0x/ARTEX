@@ -126,6 +126,9 @@ func objectProperty(parent map[string]any, key string) map[string]any {
 }
 
 func (s *Server) agentFindingTrafficAccess(ctx context.Context, id int64, write bool) error {
+	if s.m.vault.protectsInstance() {
+		return fmt.Errorf("traffic evidence unavailable in protected mode")
+	}
 	if id <= 0 {
 		return errors.New("finding_id must be the standalone finding record ID, not an exploration node ID")
 	}

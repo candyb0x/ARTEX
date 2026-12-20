@@ -246,6 +246,9 @@ type socks5Server struct {
 // StartSOCKS5 binds and starts the opt-in RFC 1928 SOCKS5 listener on t.
 // Returns the actual bound address (useful when cfg.Addr uses port 0).
 func (t *Traffic) StartSOCKS5(cfg SOCKS5Config) (string, error) {
+	if t.ProtectedMode() {
+		return "", ErrProtectedMode
+	}
 	cfg = cfg.withDefaults()
 	ln, err := net.Listen("tcp", cfg.Addr)
 	if err != nil {
