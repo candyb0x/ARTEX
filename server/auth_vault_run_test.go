@@ -127,6 +127,18 @@ func TestVaultConcurrentRevocation(t *testing.T) {
 		t.Fatalf("%d live after revoke %v", live, err)
 	}
 }
+
+// Observation consent starts and ends on the database clock. Keep the test
+// event inside that interval without assuming synchronized wall clocks.
+func (f *vaultFixture) observationTime() time.Time {
+	f.t.Helper()
+	var at time.Time
+	if err := f.v.pg.QueryRow("SELECT clock_timestamp()").Scan(&at); err != nil {
+		f.t.Fatal(err)
+	}
+	return at
+}
+
 func TestVaultObservationAPI(t *testing.T) {
 	f := newVaultFixtureMode(t, "isolated")
 	path := fmt.Sprintf("/api/tasks/%d/auth-observations", f.a)
@@ -135,7 +147,7 @@ func TestVaultObservationAPI(t *testing.T) {
 	go func() { defer close(done); f.v.run(ctx) }()
 	defer func() { cancel(); <-done }()
 	f.send("PUT", path, `{"enabled":true}`, 0, 200)
-	f.v.observe(traffic.ProtectedObservation{TaskID: fmt.Sprint(f.a), EventID: uuid.NewString(), ObservedAt: time.Now(), HasAuthorization: true})
+	f.v.observe(traffic.ProtectedObservation{TaskID: fmt.Sprint(f.a), EventID: uuid.NewString(), ObservedAt: f.observationTime(), HasAuthorization: true})
 	for end := time.Now().Add(time.Second); ; {
 		if strings.Contains(string(f.send("GET", path, "", 0, 200)), "authorization") {
 			break
@@ -147,5 +159,30 @@ func TestVaultObservationAPI(t *testing.T) {
 	}
 	if strings.Contains(string(f.send("GET", taskVaultPath(f.a), "", 0, 200)), "qa_reader") {
 		t.Fatal("observation became usable")
+	}
+	// Repeating enable must preserve the existing window. Disable must
+	// remove persisted data, even if another task is still observing.
+	f.send("PUT", path, `{"enabled":true}`, 0, 200)
+	if !strings.Contains(string(f.send("GET", path, "", 0, 200)), "authorization") {
+		t.Fatal("repeated enable reset the observation window")
+	}
+	peer := fmt.Sprintf("/api/tasks/%d/auth-observations", f.b)
+	f.send("PUT", peer, `{"enabled":true}`, 0, 200)
+	at := f.observationTime()
+	if err := f.v.pg.RecordAuthObservation(ctx, f.b, uuid.New(), at, true, false, false); err != nil {
+		t.Fatal(err)
+	}
+	f.send("PUT", path, `{"enabled":false}`, 0, 200)
+	var count int
+	if err := f.v.pg.QueryRow("SELECT count(*) FROM auth_observations WHERE task_id=$1", f.a).Scan(&count); err != nil || count != 0 {
+		t.Fatal("disabled task retained observations", err)
+	}
+	f.send("PUT", path, `{"enabled":true}`, 0, 200)
+	if err := f.v.pg.RecordAuthObservation(ctx, f.a, uuid.New(), at, false, true, false); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(f.send("GET", path, "", 0, 200)), "authorization") ||
+		!strings.Contains(string(f.send("GET", peer, "", 0, 200)), "cookie") {
+		t.Fatal("observation crossed a task or consent boundary")
 	}
 }

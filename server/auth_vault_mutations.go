@@ -59,7 +59,14 @@ func (c *vaultCall) change() (vaultResponse, error) {
 		if c.decode(&p) != nil || p.Enabled == nil || c.task.Ended {
 			return nil, invalidVault
 		}
-		_, err := c.tx.ExecContext(c.ctx, `UPDATE tasks SET auth_observe=$2,auth_observe_since=CASE WHEN $2 THEN clock_timestamp() END WHERE id=$1`, c.task.ID, *p.Enabled)
+		// Keep the original start on repeated enable. A disable must close
+		// the consent window and remove its observations atomically.
+		_, err := c.tx.ExecContext(c.ctx, `UPDATE tasks SET auth_observe=$2,auth_observe_since=CASE
+ WHEN $2 AND auth_observe AND auth_observe_since IS NOT NULL THEN auth_observe_since
+ WHEN $2 THEN clock_timestamp() END WHERE id=$1`, c.task.ID, *p.Enabled)
+		if err == nil && !*p.Enabled {
+			_, err = c.tx.ExecContext(c.ctx, "DELETE FROM auth_observations WHERE task_id=$1", c.task.ID)
+		}
 		return ok, err
 	case "enroll":
 		var p struct {
@@ -116,7 +123,10 @@ func (c *vaultCall) change() (vaultResponse, error) {
 		return nil, staleVault
 	}
 	if c.action == "revoke" {
-		_, err = c.tx.ExecContext(c.ctx, `UPDATE auth_vault_versions SET state='revoked',revoked_at=clock_timestamp(),sealed_ref=NULL,epoch=epoch+1
+		if e.EndedAt != nil {
+			return nil, conflictVault
+		}
+		_, err = c.tx.ExecContext(c.ctx, `UPDATE auth_vault_versions SET state='revoked',revoked_at=clock_timestamp(),sealed_ref=NULL,verification_due_at=NULL,epoch=epoch+1
  WHERE entry_id=$1 AND version=$2 AND revoked_at IS NULL`, e.ID, e.Version)
 		return ok, err
 	}
@@ -188,8 +198,13 @@ func (c *vaultCall) bind() (vaultResponse, error) {
 		return nil, err
 	}
 	id := uuid.NewString()
-	_, err = c.tx.ExecContext(c.ctx, `INSERT INTO task_auth_sessions(id,task_id,entry_id,material_version,session_key,granted_by,binding_until)
- VALUES($1,$2,$3,$4,$5,$6,$7)`, id, c.task.ID, e.ID, e.Version, p.Key, c.user, p.Until)
+	result, err := c.tx.ExecContext(c.ctx, `INSERT INTO task_auth_sessions(id,task_id,entry_id,material_version,session_key,granted_by,binding_until)
+ SELECT $1,$2,$3,$4,$5,$6,$7 WHERE $7::timestamptz>clock_timestamp()`, id, c.task.ID, e.ID, e.Version, p.Key, c.user, p.Until)
+	if err == nil {
+		if n, _ := result.RowsAffected(); n != 1 {
+			return nil, conflictVault
+		}
+	}
 	return vaultResponse{"binding_id": id, "synthetic": true, "binding_until": p.Until}, err
 }
 
@@ -202,7 +217,7 @@ func (c *vaultCall) verify(b av.Binding) (vaultResponse, error) {
 		return nil, conflictVault
 	}
 	// Serialize both budget dimensions across instances.
-	if _, err := c.tx.ExecContext(c.ctx, "SELECT pg_advisory_xact_lock(hashtextextended('auth-verify-'||$1::bigint::text,0))", c.task.ID); err != nil {
+	if _, err := c.tx.ExecContext(c.ctx, "SELECT pg_advisory_xact_lock(hashtextextended('auth-verify-'||($1::bigint)::text,0))", c.task.ID); err != nil {
 		return nil, err
 	}
 	var taskCount, entryCount int
@@ -235,5 +250,9 @@ func (c *vaultCall) verify(b av.Binding) (vaultResponse, error) {
 	if n, _ := result.RowsAffected(); n != 1 {
 		return nil, staleVault
 	}
-	return vaultResponse{"synthetic": true, "sent": false, "verification": "verified", "verification_due_at": until}, err
+	return vaultResponse{
+		"synthetic": true, "sent": false, "verification": "verified",
+		"verification_due_at": until, "state": "verified", "verified": true,
+		"reason": "OK", "verified_at": now,
+	}, err
 }

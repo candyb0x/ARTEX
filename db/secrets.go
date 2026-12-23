@@ -22,7 +22,8 @@ import (
 )
 
 // Secrets at rest: AES-256-GCM, a random nonce per value, AAD "<table>.<column>"
-// ("settings.<key>" for the secret settings).
+// ("settings.<key>" for the secret settings). Synthetic vault markers also
+// authenticate their version row, entry and version number.
 // TEXT stores "enc:v1:<base64(nonce||ciphertext)>"; JSONB stores
 // {"__artex_enc":"enc:v1:..."} over the canonical JSON. Empty values stay empty.
 // A value that fails to decrypt is an error, never returned as-is.
@@ -302,6 +303,9 @@ func (d *DB) InitSecrets(keyDir string) error {
 		}
 		// A key other than the one that sealed the data fails here, at startup.
 		for _, c := range secretColumns {
+			if c == colVaultMarker {
+				continue // Checked against the database row below.
+			}
 			var v string
 			err := conn.QueryRowContext(ctx, `SELECT `+c.valueExpr()+` FROM `+c.table+` WHERE `+c.valueExpr()+` LIKE 'enc:v1:%'`+c.rowFilter()+` LIMIT 1`).Scan(&v)
 			if err == nil {
@@ -310,6 +314,17 @@ func (d *DB) InitSecrets(keyDir string) error {
 			if err != nil && err != sql.ErrNoRows {
 				return fmt.Errorf("secret key check: %w", err)
 			}
+		}
+		tx, err := conn.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if _, err := rewrapVaultMarkers(ctx, tx, box, box); err != nil {
+			return fmt.Errorf("vault marker startup check: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return err
 		}
 		n, err := backfillSecrets(ctx, conn, box)
 		if err != nil {
@@ -384,6 +399,9 @@ func loadSecretKey(ctx context.Context, conn *sql.Conn, keyDir string) ([]byte, 
 func backfillSecrets(ctx context.Context, conn *sql.Conn, box *secretBox) (int, error) {
 	total := 0
 	for _, c := range secretColumns {
+		if c == colVaultMarker {
+			continue // Vault markers never allow plaintext backfill.
+		}
 		var ids []any // int64 ids, or the settings key
 		var olds, news []string
 		rows, err := conn.QueryContext(ctx, `SELECT `+c.idCol()+`, `+c.col+`::text FROM `+c.table+` WHERE `+c.col+` IS NOT NULL`+c.rowFilter())
@@ -466,10 +484,17 @@ func (d *DB) RotateSecretKey(ctx context.Context, oldKey, newKey []byte, invalid
 		// again until commit: the uniqueness hashes are rehashed below, and a
 		// write in between would be sealed or hashed under the old key.
 		if _, err := tx.ExecContext(ctx, `LOCK TABLE proxy_pool, auth_vault_versions IN SHARE ROW EXCLUSIVE MODE`); err != nil {
-			return fmt.Errorf("lock proxy_pool: %w", err)
+			return fmt.Errorf("lock secret tables: %w", err)
 		}
 
+		rotated, err = rewrapVaultMarkers(ctx, tx, oldBox, newBox)
+		if err != nil {
+			return fmt.Errorf("rotate vault markers: %w", err)
+		}
 		for _, c := range secretColumns {
+			if c == colVaultMarker {
+				continue
+			}
 			type rowUpdate struct {
 				id       any
 				oldRaw   string

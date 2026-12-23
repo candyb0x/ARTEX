@@ -40,6 +40,8 @@ type Entry struct {
 	Version     int64      `json:"material_version"`
 	Mode        string     `json:"custody_mode"`
 	State       string     `json:"state"`
+	CreatedAt   time.Time  `json:"created_at"`
+	EndedAt     *time.Time `json:"ended_at,omitempty"`
 	VerifiedAt  *time.Time `json:"verified_at,omitempty"`
 	Due         *time.Time `json:"verification_due_at,omitempty"`
 	RetainUntil time.Time  `json:"retain_until"`

@@ -110,6 +110,7 @@ func startLoginLab(t *testing.T, f *vaultFixture, cookie bool) *loginLab {
 		}
 		mux.HandleFunc("GET /api/me", requireSession(func(w http.ResponseWriter, r *http.Request, _ *db.UserSession) { s.me(w, r) }))
 		mux.HandleFunc("/api/tasks/", requireSession(func(w http.ResponseWriter, r *http.Request, _ *db.UserSession) { vault.ServeHTTP(w, r) }))
+		mux.HandleFunc("/api/auth-vault/", requireSession(func(w http.ResponseWriter, r *http.Request, _ *db.UserSession) { vault.ServeHTTP(w, r) }))
 		mux.HandleFunc("GET /restricted", requireSession(func(w http.ResponseWriter, r *http.Request, _ *db.UserSession) { deny(w, r) }))
 		mux.HandleFunc("POST /api/auth/logout", requireSession(func(w http.ResponseWriter, _ *http.Request, row *db.UserSession) {
 			if ok, err := pg.RevokeSession(row.ID); err != nil || !ok {
@@ -121,6 +122,7 @@ func startLoginLab(t *testing.T, f *vaultFixture, cookie bool) *loginLab {
 		}))
 	} else {
 		mux.Handle("/api/tasks/", s.requireAuth(vault))
+		mux.Handle("/api/auth-vault/", s.requireAuth(vault))
 		mux.HandleFunc("POST /api/auth/login", s.authLogin)
 		mux.Handle("GET /api/me", s.requireAuth(http.HandlerFunc(s.me)))
 		mux.Handle("GET /restricted", s.requireAuth(http.HandlerFunc(deny)))
@@ -418,9 +420,19 @@ func TestVaultLoopbackLoginLifecycle(t *testing.T) {
 			if limited.StatusCode != 403 || !first.allowed(t) || client.truth(t) != "active" {
 				t.Fatal("permission denial did not preserve login")
 			}
-			// Wait for the real session lifetime. No writes, mocks or manual
-			// changes to any expiry, verification or revocation field.
-			timer := time.NewTimer(labLifetime + 50*time.Millisecond)
+			// The application issues the login and PostgreSQL provides ground
+			// truth. Allow both clocks to cross the original deadline. Never
+			// poll the worker for a preferred answer or edit any expiry.
+			var expires, dbNow time.Time
+			if err := site.pg.QueryRowContext(t.Context(), `SELECT expires_at,clock_timestamp()
+ FROM user_sessions WHERE user_id=$1 AND user_agent=$2`, site.account.ID, client.device).Scan(&expires, &dbNow); err != nil {
+				t.Fatal(err)
+			}
+			wait := max(labLifetime, expires.Sub(dbNow))
+			if wait > 2*labLifetime {
+				t.Fatalf("unexpected login deadline or excessive clock skew: %v", wait)
+			}
+			timer := time.NewTimer(wait + 50*time.Millisecond)
 			defer timer.Stop()
 			select {
 			case <-timer.C:
@@ -457,6 +469,32 @@ func TestVaultLoopbackLoginLifecycle(t *testing.T) {
 			score("logout", "revoked", second)
 			if status, match := peer.identity(t); status != 200 || !match || peer.truth(t) != "active" || !other.allowed(t) {
 				t.Fatal("logout affected independent session")
+			}
+			// A signed-out client loses history access. An independent login
+			// of the same owner can still audit the two ended grants.
+			denied := client.call(t, "GET", vaultHistory, nil)
+			denied.Body.Close()
+			if denied.StatusCode != http.StatusUnauthorized {
+				t.Fatal("signed-out client retained history access")
+			}
+			history := peer.call(t, "GET", vaultHistory, nil)
+			defer history.Body.Close()
+			var report struct{ Entries []vaultEntryView }
+			if history.StatusCode != 200 || history.Header.Get("Cache-Control") != "no-store" ||
+				json.NewDecoder(history.Body).Decode(&report) != nil || len(report.Entries) != 2 {
+				t.Fatal("missing private login history")
+			}
+			for _, row := range report.Entries {
+				want := map[string]string{first.entryID: "LOGIN_EXPIRED", second.entryID: "LOGIN_REVOKED"}[row.ID]
+				if want == "" || row.EndedAt == nil || row.LinkedTasks != 0 {
+					t.Fatal("unexpected identity in ended history")
+				}
+				events := peer.call(t, "GET", "/api/auth-vault/entries/"+row.ID+"/events", nil)
+				data, err := io.ReadAll(events.Body)
+				events.Body.Close()
+				if err != nil || events.StatusCode != 200 || !bytes.Contains(data, []byte(want)) {
+					t.Fatalf("expected termination reason %s", want)
+				}
 			}
 			t.Log("LOGIN_CONTROLS guest=401 failed_login=401 restricted=403 client_retained_material_on_expiry=true logout=204 peer=active")
 			identity.report(t, "local_identity_endpoint")

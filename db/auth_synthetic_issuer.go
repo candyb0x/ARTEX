@@ -71,7 +71,11 @@ func fixtureDigest(session string, key []byte) []byte {
 	return h.Sum(nil)
 }
 
-func newSyntheticEvidence(e av.Entry, now time.Time) (string, []byte, error) {
+func newSyntheticEvidence(e av.Entry, versionID string, now time.Time) (string, []byte, error) {
+	box := activeSecretBox.Load()
+	if box == nil {
+		return "", nil, errNoSecretKey
+	}
 	p := syntheticEnvelope{
 		Binding: vaultMarker(e), Key: make([]byte, 32),
 		Cookie: fixtureCookie{Name: "sid", Value: rand.Text(), Origin: av.Origin, Path: "/", Secure: true, Expires: e.Expires},
@@ -90,7 +94,7 @@ func newSyntheticEvidence(e av.Entry, now time.Time) (string, []byte, error) {
 	if err != nil {
 		return "", nil, err
 	}
-	sealed, err := sealSecret(colVaultMarker, string(encoded))
+	sealed, err := box.sealMarker(vaultMarkerRow{versionID, e.ID, e.Version}, string(encoded))
 	return sealed, fixtureDigest(p.Cookie.Value, p.Key), err
 }
 
@@ -140,13 +144,14 @@ func (s issuerSession) sessionProof(p syntheticEnvelope, now time.Time) av.Evide
 	return av.Evidence{State: "verified", Until: av.Earliest(s.expires, p.Cookie.Expires)}
 }
 
-func inspectSynthetic(e *av.Entry, marker string, session issuerSession, now time.Time) {
+func inspectSynthetic(e *av.Entry, versionID, marker string, session issuerSession, now time.Time) {
 	e.Present = false
 	e.Proof = av.Evidence{State: "unknown"}
-	if !isSealed(colVaultMarker, marker) {
+	box := activeSecretBox.Load()
+	if box == nil || marker == "" {
 		return
 	}
-	plain, err := openSecret(colVaultMarker, marker)
+	plain, err := box.openMarker(vaultMarkerRow{versionID, e.ID, e.Version}, marker)
 	if err != nil {
 		return
 	}

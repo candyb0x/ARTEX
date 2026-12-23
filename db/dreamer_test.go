@@ -8,12 +8,11 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-	"testing/fstest"
 )
 
 func dreamerUpgradeTask(t *testing.T, dsn string, through int) (*DB, *Task) {
 	t.Helper()
-	d, err := openWithMigrations(dsn, dreamerMigrationsThrough(t, through))
+	d, err := openWithMigrations(dsn, migrationsThrough(t, through))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -29,7 +28,7 @@ func TestDreamerMigrationUpgradeReplayAndReopen(t *testing.T) {
 	dsn := scratchDSN(t, "dreamer_upgrade")
 	d, task := dreamerUpgradeTask(t, dsn, 31)
 	d.Close()
-	d, err := Open(dsn)
+	d, err := openWithMigrations(dsn, migrationsThrough(t, 32))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,17 +147,3 @@ func TestDreamerBatchIsolationPagingAndIdempotence(t *testing.T) {
 }
 
 // Dreamer upgrade fixtures start before the migration being tested.
-func dreamerMigrationsThrough(t *testing.T, version int) fs.FS {
-	t.Helper()
-	ms, err := loadMigrations(migrationsFS())
-	if err != nil {
-		t.Fatal(err)
-	}
-	out := fstest.MapFS{}
-	for _, m := range ms {
-		if m.version <= version {
-			out[m.name] = &fstest.MapFile{Data: []byte(m.sql)}
-		}
-	}
-	return out
-}

@@ -23,7 +23,10 @@ import (
 func (s *Server) registerVault(m *apiMux) {
 	s.handle(m, "GET /api/auth-vault/status", perm.Authenticated, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		writeJSON(w, 200, vaultResponse{"protected": s.m != nil && s.m.vault.protectsInstance()})
+		writeJSON(w, 200, vaultResponse{
+			"enabled":   s.m != nil && s.m.vault != nil && s.m.vault.enabled,
+			"protected": s.m != nil && s.m.vault.protectsInstance(),
+		})
 	})
 	for pattern, action := range map[string]string{
 		"GET /api/tasks/{id}/auth-observations":             "observations",
@@ -309,23 +312,37 @@ func (v *vaultService) bindings(ctx context.Context, tx *sql.Tx, t av.Task, now 
 // This is distinct from a task-specific denial.
 type vaultEntryView struct {
 	av.Entry
-	CanBind *bool `json:"can_bind"`
+	CanBind     *bool `json:"can_bind"`
+	LinkedTasks int   `json:"linked_tasks"`
 }
 
 func (c *vaultCall) entryViews(entries []av.Entry) ([]vaultEntryView, error) {
+	counts := make(map[string]int)
 	linked := make(map[string]bool)
-	if c.task.ID > 0 {
-		rows, err := c.tx.QueryContext(c.ctx, `SELECT entry_id::text FROM task_auth_sessions WHERE task_id=$1 AND revoked_at IS NULL AND binding_until>$2`, c.task.ID, c.now)
+	ids := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if e.EndedAt == nil {
+			ids = append(ids, e.ID)
+		}
+	}
+	if len(ids) > 0 {
+		// Owner pages expose counts only. Never return another task's ID,
+		// session key or run details to this task.
+		rows, err := c.tx.QueryContext(c.ctx, `SELECT entry_id::text,count(*),bool_or(task_id=$1)
+ FROM task_auth_sessions WHERE revoked_at IS NULL AND binding_until>$2
+ AND entry_id=ANY($3::text[]::uuid[]) GROUP BY entry_id`, c.task.ID, c.now, ids)
 		if err != nil {
 			return nil, err
 		}
 		defer rows.Close()
 		for rows.Next() {
 			var id string
-			if err := rows.Scan(&id); err != nil {
+			var count int
+			var bound bool
+			if err := rows.Scan(&id, &count, &bound); err != nil {
 				return nil, err
 			}
-			linked[id] = true
+			counts[id], linked[id] = count, bound
 		}
 		if err := rows.Err(); err != nil {
 			return nil, err
@@ -336,13 +353,13 @@ func (c *vaultCall) entryViews(entries []av.Entry) ([]vaultEntryView, error) {
 		e.Project(c.task, c.now)
 		var eligible *bool
 		if c.task.ID > 0 {
-			if linked[e.ID] {
+			if linked[e.ID] && e.CanBind {
 				e.CanBind = false
 				e.Reason = "ALREADY_BOUND"
 			}
 			eligible = &e.CanBind
 		}
-		out = append(out, vaultEntryView{Entry: e, CanBind: eligible})
+		out = append(out, vaultEntryView{Entry: e, CanBind: eligible, LinkedTasks: counts[e.ID]})
 	}
 	return out, nil
 }
@@ -363,18 +380,29 @@ func (c *vaultCall) read(r *http.Request) (any, error) {
 		isolated := c.service.protectsInstance()
 		return vaultResponse{"enabled": true, "synthetic": true, "protected": isolated, "can_manage": c.manage, "observations_enabled": isolated && c.task.Observe, "sessions": list}, err
 	case "entries":
+		query := r.URL.Query()
+		ended := false
+		if len(query["after"]) > 1 || len(query["view"]) > 1 {
+			return nil, invalidVault
+		}
+		if query.Has("view") {
+			if query.Get("view") != "ended" || c.task.ID != 0 {
+				return nil, invalidVault
+			}
+			ended = true
+		}
 		var cursor *string
-		if s := r.URL.Query().Get("after"); s != "" {
+		if s := query.Get("after"); s != "" {
 			if !vaultUUID(s) {
 				return nil, invalidVault
 			}
 			cursor = &s
 		}
-		list, err := db.VaultEntries(c.ctx, c.tx, c.user, c.now, cursor)
+		list, err := db.VaultEntriesByState(c.ctx, c.tx, c.user, c.now, cursor, ended)
 		if err != nil {
 			return nil, err
 		}
-		data := vaultResponse{}
+		data := vaultResponse{"synthetic": true}
 		if len(list) > 100 {
 			list = list[:100]
 			data["next"] = list[99].ID
@@ -382,17 +410,21 @@ func (c *vaultCall) read(r *http.Request) (any, error) {
 		views, err := c.entryViews(list)
 		data["entries"] = views
 		return data, err
-	case "entry", "events":
+	case "entry":
 		e, err := db.VaultEntry(c.ctx, c.tx, c.eid, c.user, false, c.now)
 		if err != nil {
 			return nil, err
 		}
-		if c.action == "entry" {
-			views, err := c.entryViews([]av.Entry{e})
-			if err != nil {
-				return nil, err
-			}
-			return views[0], nil
+		views, err := c.entryViews([]av.Entry{e})
+		if err != nil {
+			return nil, err
+		}
+		return views[0], nil
+	case "events":
+		// History needs the owner check but never needs to open a marker.
+		var ok bool
+		if err := c.tx.QueryRowContext(c.ctx, "SELECT true FROM auth_vault_entries WHERE id=$1 AND owner_user_id=$2", c.eid, c.user).Scan(&ok); err != nil {
+			return nil, err
 		}
 	case "task_events":
 		err := c.tx.QueryRowContext(c.ctx, "SELECT entry_id::text FROM task_auth_sessions WHERE task_id=$1 AND id=$2", c.task.ID, c.bid).Scan(&c.eid)
@@ -403,7 +435,8 @@ func (c *vaultCall) read(r *http.Request) (any, error) {
 		return nil, invalidVault
 	}
 	rows, err := c.tx.QueryContext(c.ctx, `SELECT action,reason,occurred_at FROM auth_session_events
- WHERE entry_id=$1 AND ($2::bigint=0 OR task_id=$2) ORDER BY id DESC LIMIT 100`, c.eid, c.task.ID)
+ WHERE entry_id=$1 AND ($2::bigint=0 OR task_id=$2) AND occurred_at>now()-interval '30 days'
+ ORDER BY id DESC LIMIT 100`, c.eid, c.task.ID)
 	if err != nil {
 		return nil, err
 	}

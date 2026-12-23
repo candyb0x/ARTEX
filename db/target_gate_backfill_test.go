@@ -12,7 +12,8 @@ import (
 func TestTargetGateBackfillMigration0022(t *testing.T) {
 	dsn := scratchDSN(t, "tg_backfill_0022")
 
-	d, err := Open(dsn)
+	// Task creation needs later scope columns. Stop before the one-time vault DDL.
+	d, err := openWithMigrations(dsn, migrationsThrough(t, 36))
 	if err != nil {
 		t.Fatalf("initial Open: %v", err)
 	}

@@ -10,7 +10,8 @@ import (
 func TestTaskScopeOperatorApprovalBackfillMigration0023(t *testing.T) {
 	dsn := scratchDSN(t, "ts_approval_0023")
 
-	d, err := Open(dsn)
+	// Task creation needs later scope columns. Stop before the one-time vault DDL.
+	d, err := openWithMigrations(dsn, migrationsThrough(t, 36))
 	if err != nil {
 		t.Fatalf("initial Open: %v", err)
 	}

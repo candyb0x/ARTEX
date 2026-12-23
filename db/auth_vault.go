@@ -48,7 +48,7 @@ func EnrollSynthetic(ctx context.Context, tx *sql.Tx, owner, task int64, mode st
 	// Lock the exact login across enrollment, including any concurrent logout.
 	var deadline time.Time
 	err := tx.QueryRowContext(ctx, `UPDATE user_sessions SET vault_lifetime=COALESCE(vault_lifetime,gen_random_uuid())
- WHERE id=$1 AND user_id=$2 AND revoked_at IS NULL AND expires_at>clock_timestamp()
+ WHERE id=$1 AND user_id=$2 AND revoked_at IS NULL AND LEAST(expires_at,$3::timestamptz)>clock_timestamp()
  RETURNING vault_lifetime::text,LEAST(expires_at,$3::timestamptz)`, login.SessionID, owner, login.ExpiresAt).Scan(&e.LoginRef, &deadline)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", ErrEnrollmentLogin
@@ -60,7 +60,8 @@ func EnrollSynthetic(ctx context.Context, tx *sql.Tx, owner, task int64, mode st
 		return "", ErrEnrollmentLogin
 	}
 	e.LoginUntil = &deadline
-	marker, digest, err := newSyntheticEvidence(e, now)
+	versionID := uuid.NewString()
+	marker, digest, err := newSyntheticEvidence(e, versionID, now)
 	if err != nil {
 		return "", err
 	}
@@ -68,11 +69,17 @@ func EnrollSynthetic(ctx context.Context, tx *sql.Tx, owner, task int64, mode st
  VALUES($1,$2,$3,$4)`, e.ID, owner, task, mode); err != nil {
 		return "", err
 	}
-	versionID := uuid.NewString()
-	_, err = tx.ExecContext(ctx, `INSERT INTO auth_vault_versions(id,entry_id,version,state,sealed_ref,credential_expires_at,retain_until,login_ref,login_until)
- VALUES($1,$2,1,'pending',$3,$4,$4,$5,$6)`, versionID, e.ID, marker, expiry, e.LoginRef, deadline)
+	// The principal's deadline can be earlier than the session row's.
+	// Lock waits and encryption must not allow a late enrollment to commit.
+	result, err := tx.ExecContext(ctx, `INSERT INTO auth_vault_versions(id,entry_id,version,state,sealed_ref,credential_expires_at,retain_until,login_ref,login_until)
+ SELECT $1,$2,1,'pending',$3,$4,$4,$5,$6 WHERE $6::timestamptz>clock_timestamp()`, versionID, e.ID, marker, expiry, e.LoginRef, deadline)
 	if err != nil {
 		return "", err
+	}
+	if n, err := result.RowsAffected(); err != nil {
+		return "", err
+	} else if n != 1 {
+		return "", ErrEnrollmentLogin
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO auth_synthetic_sessions(version_id,session_digest,authenticated,expires_at)
  VALUES ($1,$2,true,$3)`, versionID, digest, expiry)
@@ -80,8 +87,8 @@ func EnrollSynthetic(ctx context.Context, tx *sql.Tx, owner, task int64, mode st
 }
 
 const vaultProjection = `e.id::text,e.revision,e.current_version,e.custody_mode,e.owner_user_id,
- COALESCE(e.source_task_id,0),v.state,v.verified_at,v.verification_due_at,v.retain_until,
- v.credential_expires_at,v.epoch,COALESCE(v.login_ref::text,''),v.login_until,COALESCE(v.sealed_ref,''),
+ COALESCE(e.source_task_id,0),v.state,e.created_at,v.revoked_at,v.verified_at,v.verification_due_at,v.retain_until,
+ v.credential_expires_at,v.epoch,COALESCE(v.login_ref::text,''),v.login_until,v.id::text,COALESCE(v.sealed_ref,''),
  s.session_digest,COALESCE(s.authenticated,false),s.expires_at,s.revoked_at IS NOT NULL`
 const vaultSource = ` FROM auth_vault_entries e JOIN auth_vault_versions v ON v.entry_id=e.id AND v.version=e.current_version
  LEFT JOIN auth_synthetic_sessions s ON s.version_id=v.id `
@@ -89,10 +96,10 @@ const vaultSource = ` FROM auth_vault_entries e JOIN auth_vault_versions v ON v.
 type vaultScanner interface{ Scan(...any) error }
 
 func scanVault(row vaultScanner, now time.Time, e *authvault.Entry, more ...any) error {
-	var marker string
+	var versionID, marker string
 	var session issuerSession
 	var expires *time.Time
-	args := []any{&e.ID, &e.Revision, &e.Version, &e.Mode, &e.Owner, &e.Source, &e.State, &e.VerifiedAt, &e.Due, &e.RetainUntil, &e.Expires, &e.Epoch, &e.LoginRef, &e.LoginUntil, &marker}
+	args := []any{&e.ID, &e.Revision, &e.Version, &e.Mode, &e.Owner, &e.Source, &e.State, &e.CreatedAt, &e.EndedAt, &e.VerifiedAt, &e.Due, &e.RetainUntil, &e.Expires, &e.Epoch, &e.LoginRef, &e.LoginUntil, &versionID, &marker}
 	args = append(args, &session.digest, &session.authenticated, &expires, &session.revoked)
 	if err := row.Scan(append(args, more...)...); err != nil {
 		return err
@@ -100,7 +107,7 @@ func scanVault(row vaultScanner, now time.Time, e *authvault.Entry, more ...any)
 	if expires != nil {
 		session.expires = *expires
 	}
-	inspectSynthetic(e, marker, session, now)
+	inspectSynthetic(e, versionID, marker, session, now)
 	return nil
 }
 func VaultEntry(ctx context.Context, tx *sql.Tx, id string, owner int64, lock bool, now time.Time) (e authvault.Entry, err error) {
@@ -113,9 +120,27 @@ func VaultEntry(ctx context.Context, tx *sql.Tx, id string, owner int64, lock bo
 }
 
 func VaultEntries(ctx context.Context, tx *sql.Tx, owner int64, now time.Time, after *string) ([]authvault.Entry, error) {
-	rows, err := tx.QueryContext(ctx, "SELECT "+vaultProjection+vaultSource+`
+	return VaultEntriesByState(ctx, tx, owner, now, after, false)
+}
+
+// Apply the owner and lifetime filters before pagination.
+func VaultEntriesByState(ctx context.Context, tx *sql.Tx, owner int64, now time.Time, after *string, ended bool) ([]authvault.Entry, error) {
+	if !ended {
+		return vaultPage(ctx, tx, now, `
  WHERE e.owner_user_id=$1 AND v.revoked_at IS NULL AND ($2::uuid IS NULL OR e.id>$2)
- ORDER BY e.id LIMIT 101`, owner, after)
+ ORDER BY e.id`, owner, after)
+	}
+	return vaultPage(ctx, tx, now, `
+ WHERE e.owner_user_id=$1 AND v.revoked_at>$2::timestamptz-interval '30 days'
+ AND ($3::uuid IS NULL OR (v.revoked_at,e.id)<(
+   SELECT pv.revoked_at,pe.id FROM auth_vault_entries pe JOIN auth_vault_versions pv
+   ON pv.entry_id=pe.id AND pv.version=pe.current_version WHERE pe.id=$3 AND pe.owner_user_id=$1
+ ))
+ ORDER BY v.revoked_at DESC,e.id DESC`, owner, now, after)
+}
+
+func vaultPage(ctx context.Context, tx *sql.Tx, now time.Time, filter string, args ...any) ([]authvault.Entry, error) {
+	rows, err := tx.QueryContext(ctx, "SELECT "+vaultProjection+vaultSource+filter+" LIMIT 101", args...)
 	if err != nil {
 		return nil, err
 	}
@@ -168,11 +193,32 @@ func (d *DB) SweepVault(ctx context.Context) error {
 	}
 	defer tx.Rollback()
 	for _, q := range []string{
-		`UPDATE auth_vault_versions SET state='expired',revoked_at=now(),sealed_ref=NULL,epoch=epoch+1
- WHERE revoked_at IS NULL AND login_until<=now()`,
-		`UPDATE auth_vault_versions SET state=CASE WHEN credential_expires_at<=now() THEN 'expired' ELSE 'retention_ended' END,
-   revoked_at=now(),sealed_ref=NULL,epoch=epoch+1 WHERE revoked_at IS NULL AND retain_until<=now()`,
-		`UPDATE auth_vault_versions SET state='stale',epoch=epoch+1 WHERE state='verified' AND verification_due_at<=now()`,
+		// Closing the version also closes all bindings and leases. Emit the
+		// specific cause even when no worker observes the transition.
+		`WITH closed AS (
+ UPDATE auth_vault_versions SET
+   state=CASE WHEN login_until<=now() OR credential_expires_at<=now() THEN 'expired' ELSE 'retention_ended' END,
+   revoked_at=now(),sealed_ref=NULL,verification_due_at=NULL,epoch=epoch+1
+ WHERE revoked_at IS NULL AND (login_until<=now() OR retain_until<=now() OR credential_expires_at<=now())
+ RETURNING entry_id,login_until,credential_expires_at
+) INSERT INTO auth_session_events(entry_id,action,reason)
+ SELECT entry_id,'sweep',CASE WHEN login_until<=now() THEN 'LOGIN_EXPIRED'
+    WHEN credential_expires_at<=now() THEN 'LIFETIME_ENDED' ELSE 'RETENTION_ENDED' END FROM closed`,
+		`WITH ended AS (
+ UPDATE auth_vault_versions v SET
+   state=CASE WHEN s.revoked_at IS NOT NULL THEN 'revoked' WHEN NOT s.authenticated THEN 'invalid' ELSE 'expired' END,
+   revoked_at=now(),sealed_ref=NULL,verification_due_at=NULL,epoch=v.epoch+1
+ FROM auth_synthetic_sessions s WHERE v.id=s.version_id AND v.revoked_at IS NULL
+ AND (s.revoked_at IS NOT NULL OR NOT s.authenticated OR s.expires_at<=now())
+ RETURNING v.entry_id,v.state
+) INSERT INTO auth_session_events(entry_id,action,reason)
+ SELECT entry_id,'sweep',CASE state WHEN 'revoked' THEN 'ISSUER_REVOKED'
+    WHEN 'invalid' THEN 'INVALID_EVIDENCE' ELSE 'LIFETIME_ENDED' END FROM ended`,
+		`WITH elapsed AS (
+ UPDATE auth_vault_versions SET state='stale',verification_due_at=NULL,epoch=epoch+1
+ WHERE state='verified' AND verification_due_at<=now() RETURNING entry_id
+) INSERT INTO auth_session_events(entry_id,action,reason)
+ SELECT entry_id,'sweep','EVIDENCE_STALE' FROM elapsed`,
 		`UPDATE task_auth_sessions SET revoked_at=now() WHERE revoked_at IS NULL AND binding_until<=now()`,
 		`DELETE FROM auth_run_leases WHERE revoked_at IS NOT NULL OR lease_until<=now()`,
 		`DELETE FROM auth_request_log WHERE created_at<now()-interval '24 hours'`,

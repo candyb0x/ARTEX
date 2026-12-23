@@ -166,8 +166,9 @@ func TestVaultUnboundSignalsHaveNoAuthority(t *testing.T) {
 	done := make(chan struct{})
 	go func() { defer close(done); f.v.run(ctx) }()
 	defer func() { cancel(); <-done }()
+	observedAt := f.observationTime()
 	for range 3 {
-		f.v.observe(traffic.ProtectedObservation{TaskID: fmt.Sprint(f.a), EventID: uuid.NewString(), ObservedAt: time.Now(), Status: 401, HasAuthorization: true})
+		f.v.observe(traffic.ProtectedObservation{TaskID: fmt.Sprint(f.a), EventID: uuid.NewString(), ObservedAt: observedAt, Status: 401, HasAuthorization: true})
 	}
 	for end := time.Now().Add(2 * time.Second); ; {
 		rows, err := f.v.pg.AuthObservations(t.Context(), f.a)

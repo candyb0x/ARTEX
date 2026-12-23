@@ -25,7 +25,7 @@ func openScratch(t *testing.T, suffix string) (string, *DB) {
 // runs 0029_users.sql a second time over the existing tables.
 func rerunUsersMigration(t *testing.T, d *DB, dsn string) *DB {
 	t.Helper()
-	if _, err := d.Exec(`DELETE FROM schema_migrations WHERE version >= 29`); err != nil {
+	if _, err := d.Exec(`DELETE FROM schema_migrations WHERE version = 29`); err != nil {
 		t.Fatal(err)
 	}
 	d.Close()
@@ -64,7 +64,12 @@ func countUsers(t *testing.T, d *DB) int {
 // A fresh install has no password yet: the seed creates ARTEX without a hash,
 // and running the migration again neither fails nor adds a second row.
 func TestUsersMigrationFreshInstall(t *testing.T) {
-	dsn, d := openScratch(t, "users_fresh")
+	dsn := scratchDSN(t, "users_fresh")
+	d, err := openWithMigrations(dsn, migrationsThrough(t, 29))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
 	if u := mustBreakGlass(t, d); u.PasswordHash != "" {
 		t.Fatalf("fresh install: password_hash = %q, want none", u.PasswordHash)
 	}
@@ -79,16 +84,22 @@ func TestUsersMigrationFreshInstall(t *testing.T) {
 // the setting, which stays as it was. A rerun leaves an existing ARTEX row (in
 // any letter case) unchanged.
 func TestUsersMigrationUpgradeKeepsPasswordInSetting(t *testing.T) {
-	dsn, d := openScratch(t, "users_upgrade")
-	// Simulate a database from before 0029 that already has a password.
-	if _, err := d.Exec(`DROP TABLE user_sessions, user_identities, users`); err != nil {
+	dsn := scratchDSN(t, "users_upgrade")
+	d, err := openWithMigrations(dsn, migrationsThrough(t, 28))
+	if err != nil {
 		t.Fatal(err)
 	}
+	defer d.Close()
 	const hash = "$2a$10$abcdefghijklmnopqrstuuJ0123456789abcdefghijklmnopqrstu"
 	if err := d.SetSetting("auth.password_hash", hash); err != nil {
 		t.Fatal(err)
 	}
-	d = rerunUsersMigration(t, d, dsn)
+	d.Close()
+	d, err = openWithMigrations(dsn, migrationsThrough(t, 29))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
 	if u := mustBreakGlass(t, d); u.PasswordHash != "" {
 		t.Fatalf("password_hash = %q, want none: the hash stays in the setting", u.PasswordHash)
 	}

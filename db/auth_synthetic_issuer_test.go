@@ -76,12 +76,13 @@ func TestSyntheticLabelledCases(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		sealed, err := sealSecret(colVaultMarker, string(data))
+		const versionID = "test-only-version"
+		sealed, err := activeSecretBox.Load().sealMarker(vaultMarkerRow{versionID, e.ID, e.Version}, string(data))
 		if err != nil {
 			t.Fatal(err)
 		}
 		row := e
-		inspectSynthetic(&row, sealed, state, now)
+		inspectSynthetic(&row, versionID, sealed, state, now)
 		if !row.Present {
 			t.Fatal("fixture binding failed before validation")
 		}

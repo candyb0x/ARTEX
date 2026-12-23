@@ -9,7 +9,7 @@ import "testing"
 func TestCompanyScopeApprovalBackfillMigration0025(t *testing.T) {
 	dsn := scratchDSN(t, "cs_approval_0025")
 
-	d, err := Open(dsn)
+	d, err := openWithMigrations(dsn, migrationsThrough(t, 24))
 	if err != nil {
 		t.Fatalf("initial Open: %v", err)
 	}
@@ -24,7 +24,6 @@ func TestCompanyScopeApprovalBackfillMigration0025(t *testing.T) {
 		`INSERT INTO company_scope(company_id, kind, net, raw) VALUES ($1, 'cidr', '198.51.100.0/24', '198.51.100.0/24')`,
 		`INSERT INTO company_scope(company_id, kind, value, raw) VALUES ($1, 'icp', 'icp25', 'ICP 25')`,
 		`INSERT INTO company_scope(company_id, kind, value, raw) VALUES ($1, 'keyword', 'mig25', 'Mig25')`,
-		`DELETE FROM schema_migrations WHERE version >= 25`,
 	}
 	for _, st := range stmts {
 		var args []any

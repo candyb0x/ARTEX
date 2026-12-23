@@ -49,6 +49,7 @@ var BuildVersion = "dev"
 // Server exposes the ARTEX backend over a JSON HTTP API for the shadcn/ui
 // frontend.
 type Server struct {
+	vaultMaint    *vaultMaintenance // retention sweep when the vault is off
 	dreamer       *dreamerService
 	dnslogService dnslogService
 	m             *Manager
@@ -313,7 +314,9 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 			return a.TaskTimeoutWrapupMaxTurns, true
 		})
 		if m.vault != nil {
-			go m.vault.run(s.ctx)
+			m.vault.start(s.ctx)
+		} else {
+			s.vaultMaint = startVaultMaintenance(s.ctx, m.pg)
 		}
 		if s.sharedBrowserOn && !m.vault.protectsInstance() {
 			s.browser = newSharedBrowser(ctx, sharedBrowserConfig{
@@ -450,6 +453,10 @@ func (s *Server) Wait(ctx context.Context) error {
 		if s.dreamer != nil {
 			s.dreamer.wg.Wait()
 		}
+		if s.m != nil && s.m.vault != nil {
+			s.m.vault.wait()
+		}
+		s.vaultMaint.wait()
 		close(done)
 	}()
 	select {

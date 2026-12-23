@@ -76,6 +76,23 @@ func scratchDSN(t *testing.T, suffix string) string {
 	return u.String()
 }
 
+// migrationsThrough builds a real historical schema for upgrade and replay
+// tests. Never rewind the ledger across later, one-time DDL on a live schema.
+func migrationsThrough(t *testing.T, version int) fs.FS {
+	t.Helper()
+	ms, err := loadMigrations(migrationsFS())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := fstest.MapFS{}
+	for _, m := range ms {
+		if m.version <= version {
+			out[m.name] = &fstest.MapFile{Data: []byte(m.sql)}
+		}
+	}
+	return out
+}
+
 // withEmbedded returns the embedded migrations plus extra files.
 func withEmbedded(t *testing.T, extra fstest.MapFS) fstest.MapFS {
 	t.Helper()
@@ -433,7 +450,7 @@ func TestMigrationsRefuseOutOfOrderVersion(t *testing.T) {
 // Open adds the column, keeps every row live, and a second Open is a no-op.
 func TestLessonWithdrawnMigrationKeepsExistingEvidence(t *testing.T) {
 	dsn := scratchDSN(t, "lesson_withdrawn")
-	d, err := Open(dsn)
+	d, err := openWithMigrations(dsn, migrationsThrough(t, 12))
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}

@@ -65,9 +65,17 @@ func TestVaultModesIndependentOfHistory(t *testing.T) {
 				}
 			}
 			client := &vaultFixture{t: t, actor: f.actor, v: v, h: s.requirePerm(s.apiRoutes())}
-			var status struct{ Protected bool }
-			if err := json.Unmarshal(client.send("GET", "/api/auth-vault/status", "", 0, 200), &status); err != nil || status.Protected != tc.protect {
+			var status struct{ Protected, Enabled bool }
+			if err := json.Unmarshal(client.send("GET", "/api/auth-vault/status", "", 0, 200), &status); err != nil || status.Protected != tc.protect || status.Enabled != tc.enabled {
 				t.Fatal("wrong protection response", err)
+			}
+			switch {
+			case v == nil:
+				client.send("GET", vaultHistory, "", 0, 404)
+			case !tc.enabled:
+				client.send("GET", vaultHistory, "", 0, 403)
+			default:
+				client.send("GET", vaultHistory, "", 0, 200)
 			}
 			if tc.mode == "synthetic" {
 				client.send("GET", "/api/traffic", "", 0, 200)
