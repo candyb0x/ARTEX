@@ -123,8 +123,8 @@ import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useQueryState } from "@/hooks/use-query-state";
 import { intlLocale, t } from "@/i18n";
-import { api } from "@/lib/api";
-import { vaultProtected } from "@/lib/auth-vault";
+import { api, TaskLaunchUnconfirmedError } from "@/lib/api";
+import { vaultProtected, vaultStatus } from "@/lib/auth-vault";
 import { COVERAGE_PROFILES } from "@/lib/coverage-frontier";
 import { formatBytes, formatTokens } from "@/lib/format";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
@@ -296,6 +296,12 @@ function compareTasks(left: Task, right: Task, field: TaskSortField, direction: 
 }
 
 export default function TasksPage() {
+  const vault = useQuery({
+    queryKey: queryKeys.authVaultStatus(),
+    queryFn: ({ signal }) => vaultStatus(signal),
+    refetchOnWindowFocus: true,
+    gcTime: 0,
+  });
   // The sidebar's company switcher: the server returns only the tasks scoped to it.
   const companyId = useActiveCompanyID();
   const [activeTab, setActiveTab] = useQueryState("tab", "current", ["current", "archived"]);
@@ -912,6 +918,11 @@ export default function TasksPage() {
                   />
                   <BulkDeleteTasksDialog ids={[...selectedIds]} onDelete={deleteTasks} />
                 </>
+              )}
+              {vault.isSuccess && vault.data.enabled && (
+                <Button size="sm" variant="outline" asChild>
+                  <Link href="/function/auth-vault">{t("Session vault")}</Link>
+                </Button>
               )}
               <ConcurrencySettingsDialog />
               <CategoryManagementSheet
@@ -3313,6 +3324,11 @@ function CreateTaskSheet({
       draftIdRef.current = "";
       onCreated();
     } catch (e) {
+      if (e instanceof TaskLaunchUnconfirmedError) {
+        toast.warning(e.message);
+        onCreated();
+        return;
+      }
       toast.error(t("Create failed: {error}", { error: (e as Error).message }));
     } finally {
       dispatch({ type: "request/finished", key: "create" });

@@ -20,13 +20,67 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
+// The offline vault is ready only after this lifecycle has completed a
+// successful sweep. Public status never contains user or task identifiers.
+func (s *Server) vaultStatusPayload(p Principal, authenticated bool) vaultResponse {
+	var v *vaultService
+	if s.m != nil {
+		v = s.m.vault
+	}
+	resp := vaultResponse{
+		"enabled": v != nil && v.enabled, "protected": v.protectsInstance(),
+		"state": "disabled", "starting": false, "ready": false, "degraded": false,
+		"degraded_reasons": []string{},
+	}
+	if v == nil {
+		return resp
+	}
+	if !v.enabled {
+		resp["state"] = "locked"
+		return resp
+	}
+
+	running := v.running.Load()
+	cleanup := v.cleanup.snapshot()
+	switch {
+	case !running:
+		resp["state"], resp["degraded"] = "stopped", true
+		resp["degraded_reasons"] = []string{"background_stopped"}
+	case cleanup.Degraded:
+		resp["state"], resp["degraded"] = "degraded", true
+		resp["degraded_reasons"] = []string{"cleanup_failed"}
+	case !cleanup.RunActive || !cleanup.RunSettled || !cleanup.RunSuccess:
+		resp["state"], resp["starting"] = "starting", true
+	default:
+		resp["state"], resp["ready"] = "ready", true
+	}
+	if !authenticated || p.UserID <= 0 || p.Method == AuthLegacyToken || !v.admins[p.UserID] {
+		return resp
+	}
+	resp["background"] = "stopped"
+	if running {
+		resp["background"] = "running"
+	}
+	resp["cleanup_ready"] = cleanup.RunActive && cleanup.RunSettled && cleanup.RunSuccess
+	if !cleanup.LastSuccess.IsZero() {
+		resp["last_cleanup_success"] = cleanup.LastSuccess.UTC().Format(time.RFC3339Nano)
+	}
+	if !cleanup.LastAttempt.IsZero() {
+		resp["last_cleanup_attempt"] = cleanup.LastAttempt.UTC().Format(time.RFC3339Nano)
+	}
+	resp["last_cleanup_error"] = cleanup.FailureReason
+	resp["metrics"] = vaultResponse{
+		"dropped": v.dropped.Load(), "queue_full": v.queueFull.Load(),
+		"write_errors": v.writeErrors.Load(), "cleanup_failures": cleanup.Failures,
+	}
+	return resp
+}
+
 func (s *Server) registerVault(m *apiMux) {
 	s.handle(m, "GET /api/auth-vault/status", perm.Authenticated, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		writeJSON(w, 200, vaultResponse{
-			"enabled":   s.m != nil && s.m.vault != nil && s.m.vault.enabled,
-			"protected": s.m != nil && s.m.vault.protectsInstance(),
-		})
+		p, ok := requestPrincipal(r)
+		writeJSON(w, http.StatusOK, s.vaultStatusPayload(p, ok))
 	})
 	for pattern, action := range map[string]string{
 		"GET /api/tasks/{id}/auth-observations":             "observations",

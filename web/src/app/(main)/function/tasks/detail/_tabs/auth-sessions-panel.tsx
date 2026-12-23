@@ -1,6 +1,6 @@
 "use client";
 
-import { useId, useState } from "react";
+import { useId, useRef, useState } from "react";
 
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { HistoryIcon, LinkIcon, PlusIcon, RefreshCwIcon } from "lucide-react";
@@ -39,6 +39,8 @@ import {
   vaultDeadline,
   vaultEntries,
   vaultEvents,
+  vaultLoadFailure,
+  vaultMutationNotice,
 } from "@/lib/auth-vault";
 import { formatShortDateTime } from "@/lib/format";
 import { POLL, refreshQueries } from "@/lib/query/client";
@@ -47,10 +49,32 @@ import { queryKeys } from "@/lib/query/keys";
 const poll = { ...POLL, refetchInterval: 15000, gcTime: 0 };
 const date = (s?: string) => formatShortDateTime(s, { empty: "–" });
 
-export function VaultError({ retry }: { retry: () => void }) {
+export function vaultErrorMessage(error: unknown): string {
+  if (error instanceof ApiError) {
+    if (error.status === 403) return t("Access denied");
+    if (error.status === 404) return t("This list is unavailable.");
+    if (error.status === 429) return t("please retry later");
+    if ([409, 412, 422].includes(error.status)) {
+      return error.message || t("Could not update the session vault. Check the latest status.");
+    }
+  } else {
+    return t("Network error. Check the connection and retry.");
+  }
+  return t("Could not update the session vault. Check the latest status.");
+}
+
+export function VaultError({ retry, error }: { retry: () => void; error?: unknown }) {
+  let message = t("Could not load the session vault.");
+  if (error !== undefined) {
+    const failure = vaultLoadFailure(error);
+    if (failure.kind === "denied") message = t("You do not have permission to view this list.");
+    else if (failure.kind === "unauthorized") message = t("Unauthorized");
+    else if (failure.kind === "unavailable") message = t("This list is unavailable.");
+    else if (failure.kind === "network") message = t("Network error. Check the connection and retry.");
+  }
   return (
     <div role="alert" className="flex items-center gap-3 text-destructive text-sm">
-      {t("Could not load the session vault.")}
+      {message}
       <Button size="sm" variant="outline" onClick={retry}>
         {t("Retry")}
       </Button>
@@ -69,8 +93,9 @@ function stateLabel(state: string) {
     case "suspended":
       return t("Paused");
     case "expired":
-    case "retention_ended":
       return t("Expired");
+    case "retention_ended":
+      return t("Retention ended");
     case "revoked":
       return t("Revoked");
     case "invalid":
@@ -82,6 +107,36 @@ function stateLabel(state: string) {
 
 function reasonLabel(reason: string) {
   switch (reason) {
+    case "LOGIN_EXPIRED":
+      return t("The login used for enrollment expired.");
+    case "LOGIN_SHORTENED":
+      return t("The login deadline moved earlier.");
+    case "LOGIN_DELETED":
+      return t("The login record was deleted.");
+    case "LOGIN_REVOKED":
+      return t("The login used for enrollment was revoked.");
+    case "ISSUER_REVOKED":
+      return t("Revoked by issuer");
+    case "SESSION_CLEARED":
+      return t("The session cookie was cleared.");
+    case "IDENTITY_MISMATCH":
+      return t("Identity mismatch");
+    case "INVALID":
+    case "INVALID_EVIDENCE":
+      return t("Invalid session");
+    case "LIFETIME_ENDED":
+    case "EXPIRED":
+      return t("Expired");
+    case "RETENTION_ENDED":
+      return t("Retention ended");
+    case "EVIDENCE_UNAVAILABLE":
+      return t("Source unavailable");
+    case "EVIDENCE_STALE":
+      return t("Verification required");
+    case "AUTHENTICATION_REQUIRED":
+    case "LOGIN_REDIRECT":
+    case "SIGNED_OUT":
+      return t("Sign-in required");
     case "ALREADY_BOUND":
       return t("Linked to this task");
     case "TASK_ONLY":
@@ -123,10 +178,25 @@ function SessionSummary({ entry }: { entry: VaultEntry }) {
         </span>
       </div>
       <div className="flex flex-wrap gap-x-3">
+        {entry.created_at && (
+          <span>
+            {t("Created at")} · {date(entry.created_at)}
+          </span>
+        )}
+        {entry.linked_tasks !== undefined && (
+          <span>
+            {t("Linked tasks")} · {entry.linked_tasks}
+          </span>
+        )}
+        {entry.ended_at && (
+          <span>
+            {t("Ended")} · {date(entry.ended_at)}
+          </span>
+        )}
         <span>{t("Verified at {time}", { time: date(entry.verified_at) })}</span>
-        <span>{t("Recheck by {time}", { time: date(entry.verification_due_at) })}</span>
+        {!entry.ended_at && <span>{t("Recheck by {time}", { time: date(entry.verification_due_at) })}</span>}
         <span>{t("Expires at {time}", { time: date(entry.credential_expires_at) })}</span>
-        <span>{t("Keep until {time}", { time: date(vaultDeadline(entry)) })}</span>
+        {!entry.ended_at && <span>{t("Keep until {time}", { time: date(vaultDeadline(entry)) })}</span>}
         <span>
           {entry.login_until
             ? t("Login expires at {time}", { time: date(entry.login_until) })
@@ -153,14 +223,45 @@ function observationLabel(o: Observation) {
   );
 }
 
-function DecisionDialog({
+export function vaultDecisionCopy(action: Decision, destructive = false): [string, string] {
+  switch (action.kind) {
+    case "bind":
+      return [
+        t("Link to this task"),
+        t("Allow this task to read the simulated profile until {time}.", {
+          time: date(vaultDeadline(action.entry)),
+        }),
+      ];
+    case "verify":
+      return [t("Verify identity"), t("This checks the simulated identity for all linked tasks.")];
+    case "simulate":
+      return [
+        t("Simulate response"),
+        destructive
+          ? t("All linked tasks will permanently lose access to this identity.")
+          : t("This offline event affects all linked tasks. No request will be sent."),
+      ];
+    case "detach":
+      return [t("Remove from this task?"), t("Other tasks keep their access.")];
+    case "resume":
+      return [t("Resume"), t("Linked tasks need a new identity check.")];
+    case "suspend":
+      return [t("Pause"), t("All linked tasks will lose access until verification.")];
+    case "revoke":
+      return [t("Revoke for all tasks"), t("All linked tasks will permanently lose access to this identity.")];
+  }
+}
+
+export function DecisionDialog({
   action,
   close,
   accept,
+  busy = false,
 }: {
   action: Decision;
   close: () => void;
   accept: (action: Decision) => void;
+  busy?: boolean;
 }) {
   const [alias, setAlias] = useState("");
   const [scenario, setScenario] = useState<SimulationCase>("unauthorized");
@@ -180,24 +281,8 @@ function DecisionDialog({
     issuer_revoke: t("Revoked by issuer"),
   };
   const aliasInput = useId();
-  const copy = {
-    bind: [
-      t("Link to this task"),
-      t("Allow this task to read the simulated profile until {time}.", { time: date(vaultDeadline(action.entry)) }),
-    ],
-    verify: [t("Verify identity"), t("This checks the simulated identity for all linked tasks.")],
-    simulate: [
-      t("Simulate response"),
-      destructive
-        ? t("All linked tasks will permanently lose access to this identity.")
-        : t("This offline event affects all linked tasks. No request will be sent."),
-    ],
-    detach: [t("Remove from this task?"), t("Other tasks keep their access.")],
-    resume: [t("Resume"), t("Linked tasks need a new identity check.")],
-    suspend: [t("Pause"), t("All linked tasks will lose access until verification.")],
-    revoke: [t("Revoke for all tasks"), t("All linked tasks will permanently lose access to this identity.")],
-  };
-  const [title, description] = copy[action.kind];
+  const [title, description] = vaultDecisionCopy(action, destructive);
+  const bindInvalid = action.kind === "bind" && !validSessionKey(alias);
   return (
     <AlertDialog
       open
@@ -246,7 +331,7 @@ function DecisionDialog({
           <AlertDialogCancel>{t("Cancel")}</AlertDialogCancel>
           <AlertDialogAction
             variant={action.kind === "revoke" || destructive ? "destructive" : "default"}
-            disabled={action.kind === "bind" && !validSessionKey(alias)}
+            disabled={busy ? true : bindInvalid}
             onClick={() => {
               if (action.kind === "simulate") accept({ ...action, scenario });
               else accept(action.kind === "bind" ? { ...action, alias } : action);
@@ -264,57 +349,63 @@ function EntryHistory({ taskId, entryId }: { taskId: string; entryId: string }) 
   const events = useQuery({
     queryKey: [...queryKeys.authVault(taskId), "events", entryId],
     queryFn: ({ signal }) => vaultEvents(entryId, signal),
-    gcTime: 0,
+    ...poll,
   });
-  if (events.isError) return <VaultError retry={() => void events.refetch()} />;
+  if (events.isError) return <VaultError error={events.error} retry={() => void events.refetch()} />;
   if (events.isPending) return <Skeleton className="h-10 w-full" />;
   if (!events.data.length) return <p className="text-muted-foreground text-xs">{t("No data")}</p>;
   return (
-    <div className="max-h-40 overflow-auto rounded bg-muted p-2 font-mono text-xs">
+    <div className="grid max-h-40 gap-1 overflow-auto rounded bg-muted p-2 text-xs">
       {events.data.map((event) => (
         <div key={`${event.occurred_at}-${event.action}-${event.reason}`}>
-          {date(event.occurred_at)} · {event.action} {event.reason}
+          <span className="text-muted-foreground">{date(event.occurred_at)}</span>{" "}
+          <code>
+            {event.action} {event.reason}
+          </code>
+          {event.reason !== "OK" && <span> · {reasonLabel(event.reason)}</span>}
         </div>
       ))}
     </div>
   );
 }
 
-export function AuthSessionsPanel({ taskId, vault }: { taskId: string; vault: TaskVault }) {
-  const [mode, setMode] = useState<Custody>("task_only");
+function useVaultChanges(taskId: string | null) {
   const [decision, setDecision] = useState<Decision | null>(null);
-  const [history, setHistory] = useState("");
   const client = useQueryClient();
-  const key = queryKeys.authVault(taskId);
-  const entries = useInfiniteQuery({
-    queryKey: [...key, "entries"],
-    queryFn: ({ signal, pageParam }) => vaultEntries(taskId, signal, pageParam),
-    initialPageParam: "",
-    getNextPageParam: (last) => last.next || undefined,
-    enabled: vault.can_manage,
-    ...poll,
+  const refresh = () => refreshQueries(client, { queryKey: ["authVault"] });
+  const submitGuard = useRef(false);
+  const change = useMutation({
+    mutationFn: (action: VaultAction) => updateVault(taskId, action),
+    onSuccess: (data, action) => {
+      const notice = vaultMutationNotice(action, data);
+      if (notice.kind === "success") toast.success(notice.message);
+      else if (notice.kind === "warning") toast.warning(notice.message);
+      else toast.error(notice.message);
+    },
+    onError: (error) => toast.error(vaultErrorMessage(error)),
+    onSettled: () => {
+      submitGuard.current = false;
+      return refresh();
+    },
+    gcTime: 0,
   });
+  const submit = (action: VaultAction) => {
+    if (submitGuard.current || change.isPending) return;
+    submitGuard.current = true;
+    change.mutate(action);
+  };
+  return { submit, decision, setDecision, refresh, busy: change.isPending };
+}
+
+export function AuthSessionsPanel({ taskId, vault }: { taskId: string; vault: TaskVault }) {
+  const { submit, decision, setDecision, refresh, busy } = useVaultChanges(taskId);
+  const key = queryKeys.authVault(taskId);
   const observations = useQuery({
     queryKey: [...key, "observations"],
     queryFn: ({ signal }) => taskObservations(taskId, signal),
     enabled: vault.observations_enabled,
     ...poll,
   });
-  const refresh = () => refreshQueries(client, { queryKey: key });
-  const change = useMutation({
-    mutationFn: (action: VaultAction) => updateVault(taskId, action),
-    onSuccess: () => {
-      toast.success(t("Saved"));
-    },
-    onError: (error) => {
-      if (error instanceof ApiError && error.status === 403) toast.error(t("Access denied"));
-      else if (error instanceof ApiError && error.status === 429) toast.error(t("please retry later"));
-      else toast.error(t("Could not update the session vault. Check the latest status."));
-    },
-    onSettled: refresh,
-    gcTime: 0,
-  });
-  const busy = change.isPending;
   return (
     <div className="grid min-w-0 gap-4">
       <Card>
@@ -403,7 +494,7 @@ export function AuthSessionsPanel({ taskId, vault }: { taskId: string; vault: Ta
                 aria-label={t("Passive observations")}
                 checked={vault.observations_enabled}
                 disabled={busy || !vault.can_manage}
-                onCheckedChange={(enabled) => change.mutate({ kind: "observe", enabled })}
+                onCheckedChange={(enabled) => submit({ kind: "observe", enabled })}
               />
               <span>{t("Passive observations")}</span>
               <span className="text-muted-foreground text-xs">
@@ -437,98 +528,178 @@ export function AuthSessionsPanel({ taskId, vault }: { taskId: string; vault: Ta
               {t("New identities stop working in all linked tasks when this login ends.")}
             </CardDescription>
           </CardHeader>
-          <CardContent className="grid gap-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <NativeSelect
-                aria-label={t("Session scope")}
-                value={mode}
-                disabled={busy}
-                onChange={(e) => setMode(e.target.value as Custody)}
-              >
-                <NativeSelectOption value="task_only">{t("This task only")}</NativeSelectOption>
-                <NativeSelectOption value="reusable">{t("Reusable")}</NativeSelectOption>
-              </NativeSelect>
-              <Button disabled={busy || !entries.isSuccess} onClick={() => change.mutate({ kind: "enroll", mode })}>
-                <PlusIcon />
-                {t("Add simulated identity")}
-              </Button>
-            </div>
-            {entries.isError && <VaultError retry={() => void entries.refetch()} />}
-            {entries.isPending && <Skeleton className="h-16 w-full" />}
-            {entries.isSuccess && entries.data.pages.every((page) => page.entries.length === 0) && (
-              <span className="text-muted-foreground">{t("No data")}</span>
-            )}
-            {entries.isSuccess &&
-              entries.data.pages
-                .flatMap((page) => page.entries)
-                .map((entry) => (
-                  <div className="grid gap-2 border-t pt-3" key={entry.id}>
-                    <SessionSummary entry={entry} />
-                    <div className="flex flex-wrap items-center gap-1">
-                      {entry.can_bind ? (
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          disabled={busy}
-                          onClick={() => setDecision({ kind: "bind", entry, alias: "" })}
-                        >
-                          <LinkIcon />
-                          {t("Link to this task")}
-                        </Button>
-                      ) : (
-                        entry.reason !== "REVOKED" && <Badge variant="outline">{reasonLabel(entry.reason)}</Badge>
-                      )}
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        aria-expanded={history === entry.id}
-                        onClick={() => setHistory(history === entry.id ? "" : entry.id)}
-                      >
-                        <HistoryIcon />
-                        {t("Audit events")}
-                      </Button>
-                      {["pending", "verified", "stale", "suspended"].includes(entry.state) && (
-                        <div className="ml-auto flex flex-wrap gap-1">
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            disabled={busy}
-                            onClick={() =>
-                              setDecision({ kind: entry.state === "suspended" ? "resume" : "suspend", entry })
-                            }
-                          >
-                            {entry.state === "suspended" ? t("Resume") : t("Pause")}
-                          </Button>
-                          <Button
-                            variant="destructive"
-                            size="sm"
-                            disabled={busy}
-                            onClick={() => setDecision({ kind: "revoke", entry })}
-                          >
-                            {t("Revoke for all tasks")}
-                          </Button>
-                        </div>
-                      )}
-                    </div>
-                    {history === entry.id && <EntryHistory taskId={taskId} entryId={entry.id} />}
-                  </div>
-                ))}
-            {entries.hasNextPage && (
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={busy || entries.isFetching}
-                onClick={() => void entries.fetchNextPage()}
-              >
-                {t("Load more")}
-              </Button>
-            )}
-          </CardContent>
+          <VaultInventory
+            taskId={taskId}
+            busy={busy}
+            setDecision={setDecision}
+            enroll={(mode) => submit({ kind: "enroll", mode })}
+          />
         </Card>
       )}
       {vault.can_manage && decision && (
-        <DecisionDialog action={decision} close={() => setDecision(null)} accept={change.mutate} />
+        <DecisionDialog action={decision} close={() => setDecision(null)} accept={submit} busy={busy} />
       )}
     </div>
+  );
+}
+
+export function OwnerVaultPanel({
+  ended,
+  onRefresh,
+  refreshLabel,
+}: {
+  ended: boolean;
+  onRefresh?: () => Promise<void> | void;
+  refreshLabel?: string;
+}) {
+  const { submit, decision, setDecision, refresh, busy } = useVaultChanges(null);
+  const handleRefresh = () => {
+    if (onRefresh) {
+      void onRefresh();
+      return;
+    }
+    void refresh();
+  };
+  return (
+    <div className="grid min-w-0 gap-4">
+      <Card>
+        <CardHeader>
+          <CardTitle>{ended ? t("Ended sessions in the last 30 days") : t("Current sessions")}</CardTitle>
+          <CardDescription>
+            {t("Only identities you registered are shown. Audit events are kept for 30 days.")}
+          </CardDescription>
+          <CardAction>
+            <Button
+              aria-label={refreshLabel ?? t("Refresh")}
+              variant="outline"
+              size="icon-sm"
+              disabled={busy}
+              onClick={handleRefresh}
+            >
+              <RefreshCwIcon />
+            </Button>
+          </CardAction>
+        </CardHeader>
+        <VaultInventory key={String(ended)} taskId={null} ended={ended} busy={busy} setDecision={setDecision} />
+        {!ended && decision && (
+          <DecisionDialog action={decision} close={() => setDecision(null)} accept={submit} busy={busy} />
+        )}
+      </Card>
+    </div>
+  );
+}
+
+function VaultInventory({
+  taskId,
+  ended = false,
+  busy,
+  setDecision,
+  enroll,
+}: {
+  taskId: string | null;
+  ended?: boolean;
+  busy: boolean;
+  setDecision: (action: Decision) => void;
+  enroll?: (mode: Custody) => void;
+}) {
+  const [mode, setMode] = useState<Custody>("task_only");
+  const [history, setHistory] = useState("");
+  const scope = taskId ?? "owner";
+  const entries = useInfiniteQuery({
+    queryKey: [...queryKeys.authVault(scope), ended ? "ended" : "entries"],
+    queryFn: ({ signal, pageParam }) => vaultEntries(taskId, signal, pageParam, ended),
+    initialPageParam: "",
+    getNextPageParam: (last) => last.next || undefined,
+    ...poll,
+  });
+  return (
+    <CardContent className="grid gap-3">
+      {enroll && (
+        <div className="flex flex-wrap items-center gap-2">
+          <NativeSelect
+            aria-label={t("Session scope")}
+            value={mode}
+            disabled={busy}
+            onChange={(e) => setMode(e.target.value as Custody)}
+          >
+            <NativeSelectOption value="task_only">{t("This task only")}</NativeSelectOption>
+            <NativeSelectOption value="reusable">{t("Reusable")}</NativeSelectOption>
+          </NativeSelect>
+          <Button disabled={busy || !entries.isSuccess} onClick={() => enroll(mode)}>
+            <PlusIcon />
+            {t("Add simulated identity")}
+          </Button>
+        </div>
+      )}
+      {entries.isError && <VaultError error={entries.error} retry={() => void entries.refetch()} />}
+      {entries.isPending && <Skeleton className="h-16 w-full" />}
+      {entries.isSuccess && entries.data.pages.every((page) => page.entries.length === 0) && (
+        <span className="text-muted-foreground">{t("No data")}</span>
+      )}
+      {entries.isSuccess &&
+        entries.data.pages
+          .flatMap((page) => page.entries)
+          .map((entry) => (
+            <div className="grid gap-2 border-t pt-3" key={entry.id}>
+              <SessionSummary entry={entry} />
+              <div className="flex flex-wrap items-center gap-1">
+                {taskId !== null &&
+                  (entry.can_bind ? (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={busy}
+                      onClick={() => setDecision({ kind: "bind", entry, alias: "" })}
+                    >
+                      <LinkIcon />
+                      {t("Link to this task")}
+                    </Button>
+                  ) : (
+                    entry.reason !== "REVOKED" && <Badge variant="outline">{reasonLabel(entry.reason)}</Badge>
+                  ))}
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  aria-expanded={history === entry.id}
+                  onClick={() => setHistory(history === entry.id ? "" : entry.id)}
+                >
+                  <HistoryIcon />
+                  {t("Audit events")}
+                </Button>
+                {!ended && !entry.ended_at && ["pending", "verified", "stale", "suspended"].includes(entry.state) && (
+                  <div className="ml-auto flex flex-wrap gap-1">
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      disabled={busy}
+                      onClick={() => setDecision({ kind: entry.state === "suspended" ? "resume" : "suspend", entry })}
+                    >
+                      {entry.state === "suspended" ? t("Resume") : t("Pause")}
+                    </Button>
+                    <Button
+                      variant="destructive"
+                      size="sm"
+                      disabled={busy}
+                      onClick={() => setDecision({ kind: "revoke", entry })}
+                    >
+                      {t("Revoke for all tasks")}
+                    </Button>
+                  </div>
+                )}
+              </div>
+              {history === entry.id && <EntryHistory taskId={scope} entryId={entry.id} />}
+            </div>
+          ))}
+      {entries.hasNextPage && (
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={busy || entries.isFetching}
+          onClick={() => void entries.fetchNextPage()}
+        >
+          {t("Load more")}
+        </Button>
+      )}
+    </CardContent>
   );
 }

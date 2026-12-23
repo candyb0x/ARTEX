@@ -35,7 +35,8 @@
     "test:http-href": "node --test src/lib/http-href.test.mjs",
     "test:markdown": "node --import ./scripts/register-alias.mjs --test src/components/markdown.test.mjs src/lib/finding-report.test.mjs",
     "test:scroll-to-bottom": "node --import ./scripts/register-alias.mjs --test src/components/scroll-to-bottom-button.test.mjs",
-    "test:query": "node --import ./scripts/register-alias.mjs --test src/lib/query/query.test.mjs"
+    "test:query": "node --import ./scripts/register-alias.mjs --test src/lib/query/query.test.mjs",
+    "test:vault-ui": "node --import ./scripts/register-alias.mjs --test \"src/app/(main)/function/tasks/detail/_state/auth-vault-ui.test.mjs\""
   },
   "lint-staged": {
     "*.{js,ts,jsx,tsx}": ["biome check --write --no-errors-on-unmatched"]
@@ -74,6 +75,7 @@
     "@types/react-dom": "^19.2.3",
     "babel-plugin-react-compiler": "^1.0.0",
     "husky": "^9.1.7",
+    "jsdom": "^25.0.1",
     "lint-staged": "^16.4.0",
     "postcss": "^8.5.16",
     "shadcn": "^4.12.0",

@@ -1,7 +1,11 @@
 "use client";
 
+import { useMemo } from "react";
+
 import Link from "next/link";
 
+import { useQuery } from "@tanstack/react-query";
+import { KeyRound } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 
 import {
@@ -15,7 +19,10 @@ import {
 } from "@/components/ui/sidebar";
 import { APP_CONFIG } from "@/config/app-config";
 import { useCurrentUser } from "@/hooks/use-current-user";
-import { sidebarItems } from "@/navigation/sidebar/sidebar-items";
+import { t } from "@/i18n";
+import { vaultStatus } from "@/lib/auth-vault";
+import { queryKeys } from "@/lib/query/keys";
+import { type NavGroup, sidebarItems } from "@/navigation/sidebar/sidebar-items";
 import { usePreferencesStore } from "@/stores/preferences/preferences-provider";
 
 import { CompanySwitcher } from "./company-switcher";
@@ -24,6 +31,26 @@ import { NavUser } from "./nav-user";
 
 export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
   const currentUser = useCurrentUser();
+  const vault = useQuery({
+    queryKey: queryKeys.authVaultStatus(),
+    queryFn: ({ signal }) => vaultStatus(signal),
+    refetchOnWindowFocus: true,
+    gcTime: 0,
+  });
+  const navItems = useMemo<NavGroup[]>(() => {
+    if (!vault.isSuccess || !vault.data.enabled) return sidebarItems;
+    return sidebarItems.map((group) =>
+      group.id === 2
+        ? {
+            ...group,
+            items: [
+              ...group.items,
+              { id: "auth-vault", title: t("Session vault"), url: "/function/auth-vault", icon: KeyRound },
+            ],
+          }
+        : group,
+    );
+  }, [vault.isSuccess, vault.data?.enabled]);
   const { sidebarVariant, sidebarCollapsible, isSynced } = usePreferencesStore(
     useShallow((s) => ({
       sidebarVariant: s.sidebarVariant,
@@ -55,7 +82,7 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
         <CompanySwitcher />
       </SidebarHeader>
       <SidebarContent>
-        <NavMain items={sidebarItems} />
+        <NavMain items={navItems} />
         {/* <NavDocuments items={data.documents} /> */}
         {/* <NavSecondary items={data.navSecondary} className="mt-auto" /> */}
       </SidebarContent>

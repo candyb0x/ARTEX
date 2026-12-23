@@ -10,6 +10,9 @@ export type VaultEntry = {
   material_version: number;
   custody_mode: Custody;
   state: string;
+  created_at?: string;
+  ended_at?: string;
+  linked_tasks?: number;
   verified_at?: string;
   verification_due_at?: string;
   retain_until: string;
@@ -88,16 +91,103 @@ function taskPath(taskId: string): string {
 
 const entriesPath = "/auth-vault/entries";
 
-export async function vaultProtected(signal: AbortSignal): Promise<boolean> {
-  if (MOCK) return false;
+export type VaultStatus = {
+  enabled: boolean;
+  protected: boolean;
+  configured?: boolean;
+  state?: string;
+  starting?: boolean;
+  ready?: boolean;
+  degraded?: boolean;
+  degraded_reasons?: string[];
+  background?: string;
+  cleanup_ready?: boolean;
+  last_cleanup_success?: string | null;
+  last_cleanup_attempt?: string | null;
+  last_cleanup_error?: string;
+  metrics?: Record<string, number>;
+};
+
+let vaultStatusRequestSeq = 0;
+let vaultStatusSettledSeq = 0;
+
+function abortableStatus<T>(signal: AbortSignal, promise: Promise<T>): Promise<T> {
+  if (signal.aborted) return Promise.reject(new DOMException("Aborted", "AbortError"));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      signal.removeEventListener("abort", onAbort);
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        if (signal.aborted) reject(new DOMException("Aborted", "AbortError"));
+        else resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+export async function vaultStatus(signal: AbortSignal): Promise<VaultStatus> {
+  const absent = { enabled: false, protected: false };
+  if (MOCK) return absent;
+  const mySeq = ++vaultStatusRequestSeq;
   try {
-    const status = await http<{ protected: boolean }>("/auth-vault/status", { cache: "no-store", signal });
+    const status = await abortableStatus(
+      signal,
+      http<VaultStatus>("/auth-vault/status", {
+        cache: "no-store",
+        signal,
+      }),
+    );
+    if (signal.aborted || mySeq < vaultStatusSettledSeq) {
+      throw new DOMException("Stale status response discarded", "AbortError");
+    }
     if (typeof status?.protected !== "boolean") throw new Error(t("Invalid request"));
-    return status.protected;
+    vaultStatusSettledSeq = mySeq;
+    return {
+      enabled: status.enabled === true,
+      protected: status.protected,
+      ...(typeof status.configured === "boolean" ? { configured: status.configured } : {}),
+      ...(typeof status.state === "string" ? { state: status.state } : {}),
+      ...(typeof status.starting === "boolean" ? { starting: status.starting } : {}),
+      ...(typeof status.ready === "boolean" ? { ready: status.ready } : {}),
+      ...(typeof status.degraded === "boolean" ? { degraded: status.degraded } : {}),
+      ...(Array.isArray(status.degraded_reasons) && status.degraded_reasons.every((r) => typeof r === "string")
+        ? { degraded_reasons: status.degraded_reasons }
+        : {}),
+      ...(typeof status.background === "string" ? { background: status.background } : {}),
+      ...(typeof status.cleanup_ready === "boolean" ? { cleanup_ready: status.cleanup_ready } : {}),
+      ...(status.last_cleanup_success === null || typeof status.last_cleanup_success === "string"
+        ? { last_cleanup_success: status.last_cleanup_success }
+        : {}),
+      ...(status.last_cleanup_attempt === null || typeof status.last_cleanup_attempt === "string"
+        ? { last_cleanup_attempt: status.last_cleanup_attempt }
+        : {}),
+      ...(typeof status.last_cleanup_error === "string" ? { last_cleanup_error: status.last_cleanup_error } : {}),
+      ...(status.metrics && typeof status.metrics === "object" ? { metrics: status.metrics } : {}),
+    };
   } catch (error) {
-    if (error instanceof ApiError && error.status === 404) return false;
+    if (signal.aborted || (error instanceof DOMException && error.name === "AbortError")) {
+      throw error;
+    }
+    if (mySeq >= vaultStatusSettledSeq) {
+      vaultStatusSettledSeq = mySeq;
+    }
+    // Only a missing endpoint may be treated as an absent optional feature.
+    // Authorization and transport failures must remain visible to the caller.
+    if (error instanceof ApiError && error.status === 404) return absent;
     throw error;
   }
+}
+
+export async function vaultProtected(signal: AbortSignal): Promise<boolean> {
+  return (await vaultStatus(signal)).protected;
 }
 
 // The legacy form must never mount on an authorization or transport failure.
@@ -114,13 +204,26 @@ export async function taskVault(taskId: string, signal?: AbortSignal): Promise<T
   }
 }
 
-export async function vaultEntries(taskId: string, signal: AbortSignal, after = "") {
-  const search = new URLSearchParams({ task_id: taskId });
+export async function vaultEntries(taskId: string | null, signal: AbortSignal, after = "", ended = false) {
+  const search = new URLSearchParams();
+  if (taskId !== null) {
+    taskPath(taskId);
+    if (ended) throw new Error(t("Invalid request"));
+    search.set("task_id", taskId);
+  }
+  if (ended) search.set("view", "ended");
   if (after) search.set("after", after);
-  const data = await http<{ entries: VaultEntry[]; next?: string }>(`${entriesPath}?${search}`, {
-    cache: "no-store",
-    signal,
-  });
+  const data = await http<{ synthetic?: boolean; entries: VaultEntry[]; next?: string }>(
+    search.size ? `${entriesPath}?${search}` : entriesPath,
+    {
+      cache: "no-store",
+      signal,
+    },
+  );
+  const validMode = data?.synthetic === true;
+  if (taskId === null && (!validMode || !Array.isArray(data.entries))) {
+    throw new Error(t("Invalid request"));
+  }
   return { entries: data.entries ?? [], next: data.next };
 }
 
@@ -150,8 +253,11 @@ function idempotencyKey(): string {
   return Array.from(bytes, (b, i) => ([4, 6, 8, 10].includes(i) ? "-" : "") + b.toString(16).padStart(2, "0")).join("");
 }
 
-export async function updateVault(taskId: string, action: VaultAction) {
-  const task = taskPath(taskId);
+export async function updateVault(taskId: string | null, action: VaultAction) {
+  if (taskId === null && !["suspend", "resume", "revoke"].includes(action.kind)) {
+    throw new Error(t("Invalid request"));
+  }
+  const task = taskId === null ? "" : taskPath(taskId);
   const headers: Record<string, string> = { "Idempotency-Key": idempotencyKey() };
   if ("entry" in action) headers["If-Match"] = String(action.entry.revision);
   const write = (path: string, body: unknown, method = "POST") =>
@@ -192,4 +298,174 @@ export async function updateVault(taskId: string, action: VaultAction) {
       return action.kind === "revoke" ? write(path, undefined, "DELETE") : write(`${path}/${action.kind}`, {});
     }
   }
+}
+
+export type VaultMutationNotice = { kind: "success" | "warning" | "error"; message: string };
+
+const VERIFY_INVALID_REASONS = new Set([
+  "IDENTITY_MISMATCH",
+  "SESSION_CLEARED",
+  "INVALID_EVIDENCE",
+  "INVALID",
+  "SIGNED_OUT",
+  "AUTHENTICATION_REQUIRED",
+  "LOGIN_REDIRECT",
+  "EVIDENCE_UNAVAILABLE",
+  "ISSUER_REVOKED",
+  "REVOKED",
+  "EXPIRED",
+  "RETENTION_ENDED",
+  "LIFETIME_ENDED",
+]);
+const VERIFY_REVIEW_REASONS = new Set(["VERIFICATION_REQUIRED", "EVIDENCE_STALE"]);
+const VERIFY_INCONCLUSIVE_REASONS = new Set(["INCONCLUSIVE", "OUTCOME_UNKNOWN", "NETWORK_ERROR"]);
+const VERIFY_STATES = new Set([
+  "verified",
+  "stale",
+  "invalid",
+  "expired",
+  "revoked",
+  "suspended",
+  "retention_ended",
+  "version_changed",
+]);
+
+function validDueString(value: unknown): boolean {
+  if (typeof value !== "string" || !value.trim()) return false;
+  const at = Date.parse(value);
+  return Number.isFinite(at) && at > 0;
+}
+
+type VerifyVaultAction = Extract<VaultAction, { kind: "verify" | "detach" }>;
+
+function verificationNotice(action: VerifyVaultAction, data: Record<string, unknown>): VaultMutationNotice {
+  const state = typeof data.state === "string" ? data.state : "";
+  const reason = typeof data.reason === "string" ? data.reason : "";
+  const verification = typeof data.verification === "string" ? data.verification : "";
+
+  // Explicit failures and contradictions always take priority over any success marker.
+  // Historical/canonical verify replies may legally omit `ok`; only an explicit
+  // non-true `ok` (such as `ok: false`) is treated as an explicit failure.
+  if (data.ok !== undefined && data.ok !== true) {
+    return { kind: "error", message: t("Could not update the session vault. Check the latest status.") };
+  }
+  if (
+    state === "version_changed" ||
+    reason === "VERSION_CHANGED" ||
+    (typeof data.material_version === "number" &&
+      action.entry !== undefined &&
+      data.material_version !== action.entry.material_version)
+  ) {
+    return { kind: "error", message: t("Version changed") };
+  }
+  if (typeof data.entry_id === "string" && data.entry_id && action.entry && data.entry_id !== action.entry.id) {
+    return { kind: "error", message: t("Could not update the session vault. Check the latest status.") };
+  }
+  if (
+    ["invalid", "expired", "revoked", "suspended", "retention_ended"].includes(state) ||
+    verification === "failed" ||
+    VERIFY_INVALID_REASONS.has(reason)
+  ) {
+    return { kind: "error", message: t("Invalid session") };
+  }
+  if (state === "stale" || verification === "stale" || VERIFY_REVIEW_REASONS.has(reason)) {
+    return { kind: "warning", message: t("Verification required") };
+  }
+  if (VERIFY_INCONCLUSIVE_REASONS.has(reason)) {
+    return { kind: "warning", message: t("Verification inconclusive") };
+  }
+  if (state && !VERIFY_STATES.has(state)) {
+    return { kind: "warning", message: t("Verification inconclusive") };
+  }
+  if (data.synthetic !== true || data.sent !== false) {
+    return { kind: "warning", message: t("Verification inconclusive") };
+  }
+  if (state === "" || state === "verified") {
+    if (data.verified === true && verification === "verified" && reason === "OK" && state === "verified") {
+      return {
+        kind: "success",
+        message: t("Synthetic verification passed"),
+      };
+    }
+    // Legacy synthetic responses predate explicit state/verified fields. Only
+    // accept that shape in a known synthetic context and with a due timestamp.
+    if (
+      verification === "verified" &&
+      data.state === undefined &&
+      data.verified === undefined &&
+      (data.reason === undefined || data.reason === "OK") &&
+      validDueString(data.verification_due_at)
+    ) {
+      return { kind: "success", message: t("Synthetic verification passed") };
+    }
+    if (verification === "inconclusive" || state === "verified" || data.verified === false) {
+      return { kind: "warning", message: t("Verification inconclusive") };
+    }
+  }
+  return { kind: "warning", message: t("Verification inconclusive") };
+}
+
+function simulationNotice(data: Record<string, unknown>): VaultMutationNotice {
+  const state = typeof data.state === "string" ? data.state : "";
+  const reason = typeof data.reason === "string" ? data.reason : "";
+  if (
+    (data.ok !== undefined && data.ok !== true) ||
+    data.synthetic !== true ||
+    data.sent !== false ||
+    typeof data.state !== "string" ||
+    !reason
+  ) {
+    return { kind: "error", message: t("Could not update the session vault. Check the latest status.") };
+  }
+  if (state === "version_changed" || reason === "VERSION_CHANGED") {
+    return { kind: "error", message: t("Version changed") };
+  }
+  if (state === "verified") return { kind: "success", message: t("Simulation applied") };
+  if (state === "stale") return { kind: "warning", message: t("Verification required") };
+  if (["invalid", "expired", "revoked"].includes(state)) return { kind: "error", message: t("Invalid session") };
+  return { kind: "error", message: t("Could not update the session vault. Check the latest status.") };
+}
+
+// Map HTTP-200 business outcomes as well as action types. A successful HTTP
+// status is not proof that verification or a state change took effect.
+export function vaultMutationNotice(action: VaultAction, result: unknown): VaultMutationNotice {
+  if (!result || typeof result !== "object" || Array.isArray(result)) {
+    return { kind: "error", message: t("Could not update the session vault. Check the latest status.") };
+  }
+  const data = result as Record<string, unknown>;
+  switch (action.kind) {
+    case "verify":
+      return verificationNotice(action, data);
+    case "simulate":
+      return simulationNotice(data);
+    case "enroll":
+      if (typeof data.entry_id === "string" && data.entry_id && data.state === "pending") {
+        return { kind: "success", message: t("Saved") };
+      }
+      return { kind: "error", message: t("Could not update the session vault. Check the latest status.") };
+    case "bind":
+      if (typeof data.binding_id === "string" && data.binding_id) return { kind: "success", message: t("Saved") };
+      return { kind: "error", message: t("Could not update the session vault. Check the latest status.") };
+    default:
+      if (data.ok === true) return { kind: "success", message: t("Saved") };
+      return { kind: "error", message: t("Could not update the session vault. Check the latest status.") };
+  }
+}
+
+export type VaultLoadFailure = { kind: "denied" | "unauthorized" | "unavailable" | "network" | "error" };
+
+export const VAULT_STATUS_POLL_MS = 15000;
+
+export function vaultLoadFailure(error: unknown): VaultLoadFailure {
+  if (error instanceof ApiError) {
+    if (error.status === 403) return { kind: "denied" };
+    if (error.status === 401) return { kind: "unauthorized" };
+    if (error.status === 404) return { kind: "unavailable" };
+    if (error.status >= 500) return { kind: "error" };
+  }
+  if (error instanceof Error && error.message === t("Unauthorized")) return { kind: "unauthorized" };
+  if (error instanceof TypeError || (error instanceof Error && ["AbortError", "TimeoutError"].includes(error.name))) {
+    return { kind: "network" };
+  }
+  return { kind: "error" };
 }

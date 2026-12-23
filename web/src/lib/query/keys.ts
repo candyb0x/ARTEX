@@ -1,5 +1,6 @@
 export const queryKeys = {
   authVault: (taskId: string) => ["authVault", taskId] as const,
+  authVaultStatus: () => ["authVaultStatus"] as const,
   authVaultProtection: () => ["authVaultProtection"] as const,
   agents: () => ["agents"] as const,
   settings: () => ["settings"] as const,

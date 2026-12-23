@@ -139,6 +139,22 @@ const MAX_CHAT_UPLOAD_BYTES = 512 * 1024 * 1024;
 
 export { ApiError, ForbiddenError } from "@/lib/api-fetch";
 
+export class TaskLaunchUnconfirmedError extends ApiError {
+  readonly taskId: string;
+
+  constructor(id: string) {
+    super(
+      t(
+        "Task #{id} exists, but the scheduler has not confirmed receipt. Check the task list before creating another task.",
+        { id },
+      ),
+      409,
+    );
+    this.name = "TaskLaunchUnconfirmedError";
+    this.taskId = id;
+  }
+}
+
 export const TARGET_GATE_POSTURE_REFRESH_EVENT = "artex:target-gate-posture-refresh";
 
 function changesTargetGatePosture(method: string | undefined, path: string): boolean {
@@ -172,6 +188,20 @@ export async function http<T>(path: string, init?: RequestInit): Promise<T> {
     },
   });
   if (!r.ok) {
+    if (r.status === 409 && path === "/tasks" && init?.method === "POST") {
+      const detail = await r
+        .clone()
+        .json()
+        .catch(() => null);
+      if (
+        detail?.code === "TASK_LAUNCH_UNCONFIRMED" &&
+        detail.launch_state === "unconfirmed" &&
+        typeof detail.task_id === "string" &&
+        /^[1-9]\d*$/.test(detail.task_id)
+      ) {
+        throw new TaskLaunchUnconfirmedError(detail.task_id);
+      }
+    }
     throw new ApiError(await errorMessage(r, `${init?.method ?? "GET"} ${path}: ${r.status}`), r.status);
   }
   // The global posture banner reads the committed state immediately after task

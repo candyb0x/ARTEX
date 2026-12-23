@@ -2,7 +2,10 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -132,4 +135,71 @@ func countEventsForKey(t *testing.T, f *vaultFixture, action string) int {
 		t.Fatal(err)
 	}
 	return n
+}
+
+func TestVaultOfflineHealthAndAdminVisibility(t *testing.T) {
+	f := newVaultFixture(t)
+	read := func(user int64) map[string]any {
+		t.Helper()
+		req := httptest.NewRequest("GET", "/api/auth-vault/status", nil)
+		if user != 0 {
+			req = withPrincipal(req, Principal{UserID: user, Method: AuthPassword, SessionID: f.login.SessionID, ExpiresAt: f.login.ExpiresAt})
+		}
+		rec := httptest.NewRecorder()
+		f.h.ServeHTTP(rec, req)
+		if user == 0 {
+			if rec.Code != 401 {
+				t.Fatalf("anonymous status %d", rec.Code)
+			}
+			return nil
+		}
+		var data map[string]any
+		if rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != "no-store" || json.Unmarshal(rec.Body.Bytes(), &data) != nil {
+			t.Fatalf("status failed: %d", rec.Code)
+		}
+		return data
+	}
+	read(0)
+	if r := read(f.actor); r["enabled"] != true || r["ready"] != false || r["state"] != "stopped" {
+		t.Fatalf("stopped: %v", r)
+	}
+	v := f.v
+	v.running.Store(true)
+	v.cleanup.beginLifecycle(1)
+	if r := read(f.actor); r["starting"] != true || r["ready"] != false {
+		t.Fatalf("startup: %v", r)
+	}
+	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	if err := v.cleanup.sweepFor(ctx, v.pg, 1); err == nil {
+		t.Fatal("expected failed sweep")
+	}
+	if r := read(f.actor); r["state"] != "degraded" || r["ready"] != false || r["last_cleanup_error"] != "timeout" {
+		t.Fatalf("degraded: %v", r)
+	}
+	if err := v.cleanup.sweepFor(t.Context(), v.pg, 1); err != nil {
+		t.Fatal(err)
+	}
+	r := read(f.actor)
+	if r["ready"] != true || r["degraded"] != false || r["last_cleanup_success"] == nil || r["metrics"] == nil {
+		t.Fatalf("ready: %v", r)
+	}
+	var viewer int64
+	if err := v.pg.QueryRow("INSERT INTO users(username) VALUES ('read-only-user') RETURNING id").Scan(&viewer); err != nil {
+		t.Fatal(err)
+	}
+	r = read(viewer)
+	if r["ready"] != true {
+		t.Fatal("missing readiness for viewer")
+	}
+	for _, key := range []string{"background", "metrics", "cleanup_ready", "last_cleanup_attempt", "last_cleanup_error", "last_cleanup_success"} {
+		if _, ok := r[key]; ok {
+			t.Fatalf("viewer got %s", key)
+		}
+	}
+	v.cleanup.endLifecycle(1)
+	v.running.Store(false)
+	if read(f.actor)["ready"] != false {
+		t.Fatal("still ready after stopping")
+	}
 }
