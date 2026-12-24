@@ -507,6 +507,7 @@ func (s *sink) Response(f *mproxy.Flow) {
 		}
 		return
 	}
+	s.captureAuth(f)
 	if _, bypassed := s.bypass.LoadAndDelete(keyOf(f)); bypassed {
 		s.t.record(f)
 		return

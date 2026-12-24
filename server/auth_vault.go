@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/url"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,23 +21,41 @@ import (
 // The offline feature and instance-wide isolation are separate choices.
 // No setting is inferred from historical database contents.
 type vaultService struct {
-	pg           *db.DB
-	enabled      bool
-	isolated     bool
-	admins       map[int64]bool
-	observations chan traffic.ProtectedObservation
-	wg           sync.WaitGroup
-	dropped      atomic.Uint64
-	queueFull    atomic.Uint64
-
-	writeErrors       atomic.Uint64
-	lastLoggedDropped atomic.Uint64
-	started           atomic.Bool
-	running           atomic.Bool
-	loops             atomic.Int32
-	lifecycle         atomic.Uint64
-	lifecycleMu       sync.Mutex
-	cleanup           vaultCleanupState
+	pg                    *db.DB
+	traffic               *traffic.Traffic
+	enabled               bool
+	isolated              bool
+	live                  bool
+	strict                bool
+	admins                map[int64]bool
+	observations          chan traffic.ProtectedObservation
+	ingest                chan traffic.AuthTraffic
+	autoVerifyCh          chan autoVerifyJob
+	autoOnce              sync.Once
+	wg                    sync.WaitGroup
+	extractMu             sync.Mutex
+	extractCache          map[string]extractDecision
+	extractEpoch          atomic.Uint64
+	extractRefreshSet     map[string]uint64
+	extractRefreshWG      sync.WaitGroup
+	extractRefreshMax     int
+	extractRefreshTimeout time.Duration
+	extractAllowedFn      func(context.Context, string, string, []int64) (bool, error)
+	extractConfigsFn      func(context.Context, string, string) ([]ingestConfig, error)
+	upstream              atomic.Pointer[url.URL]
+	upstreamBad           atomic.Bool
+	httpState             vaultHTTPState
+	dropped               atomic.Uint64
+	queueFull             atomic.Uint64
+	permissionUnknown     atomic.Uint64
+	writeErrors           atomic.Uint64
+	lastLoggedDropped     atomic.Uint64
+	started               atomic.Bool
+	running               atomic.Bool
+	loops                 atomic.Int32
+	lifecycle             atomic.Uint64
+	lifecycleMu           sync.Mutex
+	cleanup               vaultCleanupState
 }
 
 type vaultCleanupSnapshot struct {
@@ -108,6 +128,13 @@ func vaultFailureClass(err error) string {
 	}
 }
 
+func (c *vaultCleanupState) sweep(ctx context.Context, pg *db.DB) error {
+	c.mu.Lock()
+	gen := c.currentGen
+	c.mu.Unlock()
+	return c.sweepFor(ctx, pg, gen)
+}
+
 func (c *vaultCleanupState) sweepFor(ctx context.Context, pg *db.DB, gen uint64) error {
 	now := time.Now().UTC()
 	c.mu.Lock()
@@ -154,6 +181,29 @@ func (c *vaultCleanupState) sweepFor(ctx context.Context, pg *db.DB, gen uint64)
 	}
 	c.mu.Unlock()
 	return nil
+}
+
+type vaultMetricsSnapshot struct {
+	QueueFull         uint64 `json:"queue_full"`
+	PermissionUnknown uint64 `json:"permission_unknown"`
+	WriteErrors       uint64 `json:"write_errors"`
+	CleanupFailures   uint64 `json:"cleanup_failures"`
+	Dropped           uint64 `json:"dropped"`
+	IngestQueue       int    `json:"ingest_queue"`
+	ObservationQueue  int    `json:"observation_queue"`
+	AutoVerifyQueue   int    `json:"auto_verify_queue"`
+}
+
+func (v *vaultService) metricsSnapshot() vaultMetricsSnapshot {
+	if v == nil {
+		return vaultMetricsSnapshot{}
+	}
+	return vaultMetricsSnapshot{
+		QueueFull: v.queueFull.Load(), PermissionUnknown: v.permissionUnknown.Load(),
+		WriteErrors: v.writeErrors.Load(), CleanupFailures: v.cleanup.snapshot().Failures,
+		Dropped: v.dropped.Load(), IngestQueue: len(v.ingest), ObservationQueue: len(v.observations),
+		AutoVerifyQueue: len(v.autoVerifyCh),
+	}
 }
 
 func (v *vaultService) recordQueueFull() {
@@ -212,6 +262,13 @@ func (m *vaultMaintenance) start(ctx context.Context) {
 	}()
 }
 
+func (m *vaultMaintenance) run(ctx context.Context) {
+	gen := m.lifecycle.Add(1)
+	m.cleanup.beginLifecycle(gen)
+	defer m.cleanup.endLifecycle(gen)
+	m.runFor(ctx, gen)
+}
+
 func (m *vaultMaintenance) runFor(ctx context.Context, gen uint64) {
 	m.sweepOnceFor(ctx, gen)
 	ticker := time.NewTicker(time.Minute)
@@ -244,16 +301,57 @@ func (m *vaultMaintenance) wait() {
 
 func (v *vaultService) protectsInstance() bool { return v != nil && v.isolated }
 
+// restrictsRaw reports whether raw traffic capture, LLM recording, evidence
+// exports and archives are disabled instance-wide. Practical live mode keeps
+// ARTEX's normal workflow active (redacting vault auth headers before storage),
+// whereas isolated, locked and live_strict enforce zero-trace isolation.
+func (v *vaultService) restrictsRaw() bool { return v != nil && (v.isolated || v.strict) }
+
+func (v *vaultService) isStrictLive() bool { return v != nil && v.live && v.strict }
+
+// selectTrafficStore is the single manager storage selector for all vault modes.
+// Protected/isolated modes use OpenProtected; strict live uses zero-persistence
+// OpenPrivate; ordinary live uses isolated metadata-only OpenMetadata; off and
+// synthetic keep the standard traffic recorder untouched.
+func selectTrafficStore(v *vaultService) (func(string, string) (*traffic.Traffic, error), string) {
+	if v.protectsInstance() {
+		return traffic.OpenProtected, "protected-traffic"
+	}
+	if v.restrictsRaw() {
+		return traffic.OpenPrivate, "vault-traffic"
+	}
+	if v != nil && v.live {
+		return traffic.OpenMetadata, "traffic"
+	}
+	return traffic.Open, "traffic"
+}
+
+func (v *vaultService) isAdmin(user int64) bool { return v != nil && user > 0 && v.admins[user] }
+
+func (v *vaultService) adminIDs() []int64 {
+	if v == nil || len(v.admins) == 0 {
+		return nil
+	}
+	ids := make([]int64, 0, len(v.admins))
+	for id := range v.admins {
+		if id > 0 {
+			ids = append(ids, id)
+		}
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	return ids
+}
+
 func openVault(pg *db.DB) (*vaultService, error) {
 	mode := os.Getenv("ARTEX_AUTH_VAULT")
 	switch mode {
 	case "", "off":
 		return nil, nil
-	case "locked", "synthetic", "isolated":
+	case "locked", "synthetic", "isolated", "live", "live_strict":
 	default:
 		return nil, errors.New("unsupported ARTEX_AUTH_VAULT mode")
 	}
-	v := &vaultService{pg: pg, enabled: mode != "locked", isolated: mode != "synthetic", admins: map[int64]bool{}, observations: make(chan traffic.ProtectedObservation, 256)}
+	v := &vaultService{pg: pg, enabled: mode != "locked", isolated: mode == "isolated" || mode == "locked", live: mode == "live" || mode == "live_strict", strict: mode == "live_strict", admins: map[int64]bool{}, observations: make(chan traffic.ProtectedObservation, 256), ingest: make(chan traffic.AuthTraffic, 512), autoVerifyCh: make(chan autoVerifyJob, 64), extractCache: map[string]extractDecision{}, extractRefreshSet: map[string]uint64{}}
 	if v.enabled {
 		for _, value := range strings.Split(os.Getenv("ARTEX_AUTH_VAULT_ADMINS"), ",") {
 			id, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
@@ -268,6 +366,15 @@ func openVault(pg *db.DB) (*vaultService, error) {
 		}
 	}
 	return v, nil
+}
+
+func (v *vaultService) hideRoute(pattern string) bool {
+	if !v.restrictsRaw() || !hiddenInVault(pattern) {
+		return false
+	}
+	// Live mode leaves the separate browser and static account UI intact.
+	_, path, _ := strings.Cut(pattern, " ")
+	return v.isolated || (!strings.HasPrefix(path, "/api/browser") && !strings.Contains(path, "/credentials"))
 }
 
 func hiddenInVault(pattern string) bool {
@@ -316,6 +423,7 @@ func (v *vaultService) wait() {
 		return
 	}
 	v.wg.Wait()
+	v.extractRefreshWG.Wait()
 }
 
 func (v *vaultService) run(ctx context.Context) {
@@ -333,7 +441,7 @@ func (v *vaultService) runFor(ctx context.Context, gen uint64) {
 	defer ticker.Stop()
 	if !v.enabled {
 		// Locked/disabled mode performs retention maintenance only: no
-		// observation handling or business workers.
+		// observers, automatic verification, ingest or business workers.
 		v.maintainFor(ctx, gen)
 		for {
 			select {
@@ -344,6 +452,15 @@ func (v *vaultService) runFor(ctx context.Context, gen uint64) {
 			}
 		}
 	}
+	v.autoOnce.Do(func() {
+		for i := 0; i < 2; i++ {
+			v.wg.Add(1)
+			go func() {
+				defer v.wg.Done()
+				v.autoVerifyWorker(ctx)
+			}()
+		}
+	})
 	v.maintainFor(ctx, gen)
 	for {
 		select {
@@ -351,6 +468,14 @@ func (v *vaultService) runFor(ctx context.Context, gen uint64) {
 			return
 		case <-ticker.C:
 			v.maintainFor(ctx, gen)
+		case e := <-v.ingest:
+			work, cancel := context.WithTimeout(ctx, 15*time.Second)
+			if err := v.ingestExchange(work, e); err != nil {
+				v.dropped.Add(1)
+				v.writeErrors.Add(1)
+				slog.Warn("vault ingest skipped", "reason", errorCode(err))
+			}
+			cancel()
 		case o := <-v.observations:
 			id, err := strconv.ParseInt(o.TaskID, 10, 64)
 			event, uuidErr := uuid.Parse(o.EventID)

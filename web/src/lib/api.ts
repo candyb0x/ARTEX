@@ -354,6 +354,14 @@ export type TaskEgressView = {
   entries_truncated: boolean;
 };
 
+export function newRequestKey(): string {
+  if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 15) | 64;
+  bytes[8] = (bytes[8] & 63) | 128;
+  return Array.from(bytes, (b, i) => ([4, 6, 8, 10].includes(i) ? "-" : "") + b.toString(16).padStart(2, "0")).join("");
+}
+
 export const api = {
   previewLLMPolicy: (input: LLMPolicyInput) => post<LLMCachePolicy>("/llm/policy", input),
   // Backend application version (injected via ldflags at release, default "dev").
@@ -398,45 +406,54 @@ export const api = {
       active: r.active ?? "",
     })),
   task: (id: string) => get<Task>(`/tasks/${encodeURIComponent(id)}`),
-  createTask: (input: {
-    name?: string;
-    categoryId?: number;
-    description: string;
-    goal: string;
-    llmProfileIds?: number[];
-    llmRotate?: boolean;
-    sourceTaskIds?: string[];
-    companyIds?: number[];
-    timeoutSeconds?: number;
-    seedFirstIntent?: boolean;
-    planHeartbeatSeconds?: number;
-    coverageEnabled?: boolean;
-    taskMode?: "goal" | "coverage";
-    coverageProfile?: CoverageProfile;
-    interceptRules?: AssetInterceptRuleInput[];
-    credentials?: TaskCredentialInput[];
-    targetGate?: boolean; // omitted = backend default (on for scoped tasks); false = explicit opt-out
-    turbo?: boolean; // omitted = off
-  }) =>
-    post<Task>("/tasks", {
-      name: input.name ?? "",
-      category_id: input.categoryId ?? null,
-      description: input.description,
-      goal: input.goal,
-      llm_profile_ids: input.llmProfileIds ?? [],
-      llm_rotate: input.llmRotate ?? false,
-      source_task_ids: input.sourceTaskIds ?? [],
-      company_ids: input.companyIds ?? [],
-      timeout_seconds: input.timeoutSeconds ?? 0,
-      seed_first_intent: input.seedFirstIntent ?? false,
-      plan_heartbeat_seconds: input.planHeartbeatSeconds ?? 0, // 0 = the backend normalizes to the default 600 (10min)
-      coverage_enabled: input.coverageEnabled ?? true, // on by default; false disables the asset coverage feature
-      task_mode: input.taskMode, // undefined is dropped by JSON.stringify: backend defaults to "goal"
-      coverage_profile: input.taskMode === "coverage" ? input.coverageProfile : undefined,
-      intercept_rules: input.interceptRules ?? [], // task-level asset interception rules
-      credentials: input.credentials ?? [], // test accounts declared at creation; an empty password = the agent generates and records it (#3)
-      target_gate: input.targetGate, // undefined is dropped by JSON.stringify: the backend then defaults it on for scoped tasks
-      turbo: input.turbo, // undefined is dropped by JSON.stringify, so an untouched form sends the same payload as before
+  createTask: (
+    input: {
+      name?: string;
+      categoryId?: number;
+      description: string;
+      goal: string;
+      llmProfileIds?: number[];
+      llmRotate?: boolean;
+      sourceTaskIds?: string[];
+      companyIds?: number[];
+      timeoutSeconds?: number;
+      seedFirstIntent?: boolean;
+      planHeartbeatSeconds?: number;
+      coverageEnabled?: boolean;
+      taskMode?: "goal" | "coverage";
+      coverageProfile?: CoverageProfile;
+      interceptRules?: AssetInterceptRuleInput[];
+      credentials?: TaskCredentialInput[];
+      targetGate?: boolean; // omitted = backend default (on for scoped tasks); false = explicit opt-out
+      turbo?: boolean; // omitted = off
+      autoBindVaultScope?: boolean;
+    },
+    idempotencyKey?: string,
+  ) =>
+    http<Task>("/tasks", {
+      method: "POST",
+      headers: idempotencyKey ? { "Idempotency-Key": idempotencyKey } : undefined,
+      body: JSON.stringify({
+        name: input.name ?? "",
+        category_id: input.categoryId ?? null,
+        description: input.description,
+        goal: input.goal,
+        llm_profile_ids: input.llmProfileIds ?? [],
+        llm_rotate: input.llmRotate ?? false,
+        source_task_ids: input.sourceTaskIds ?? [],
+        company_ids: input.companyIds ?? [],
+        timeout_seconds: input.timeoutSeconds ?? 0,
+        seed_first_intent: input.seedFirstIntent ?? false,
+        plan_heartbeat_seconds: input.planHeartbeatSeconds ?? 0, // 0 = the backend normalizes to the default 600 (10min)
+        coverage_enabled: input.coverageEnabled ?? true, // on by default; false disables the asset coverage feature
+        task_mode: input.taskMode, // undefined is dropped by JSON.stringify: backend defaults to "goal"
+        coverage_profile: input.taskMode === "coverage" ? input.coverageProfile : undefined,
+        intercept_rules: input.interceptRules ?? [], // task-level asset interception rules
+        credentials: input.credentials ?? [], // test accounts declared at creation; an empty password = the agent generates and records it (#3)
+        target_gate: input.targetGate, // undefined is dropped by JSON.stringify: the backend then defaults it on for scoped tasks
+        turbo: input.turbo, // undefined is dropped by JSON.stringify, so an untouched form sends the same payload as before
+        auto_bind_vault_scope: input.autoBindVaultScope,
+      }),
     }),
   taskCategories: () => get<{ categories: TaskCategory[] }>("/task-categories").then((r) => arr(r.categories)),
   updateTask: (id: string, input: { name?: string; pinned?: boolean }) => patch<Task>(`/tasks/${id}`, input),
@@ -816,6 +833,19 @@ export const api = {
     const a = document.createElement("a");
     a.href = url;
     a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  },
+  downloadVaultProxyCA: async () => {
+    const r = await apiFetch("/auth-vault/proxy-ca");
+    if (!r.ok) throw new Error(t("Export failed: {error}", { error: r.status }));
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "artex-proxy-ca.pem";
     document.body.appendChild(a);
     a.click();
     a.remove();

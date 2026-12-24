@@ -606,7 +606,7 @@ func (p *Planner) planOnce(ctx context.Context, taskID int64, as *db.AssetStore,
 	// runs in a detached goroutine so it never adds latency to this round.
 	// Compactor advances once in Plan, not on an internal retry.
 	tsx := NewToolSet(ts, "planner")
-	tsx.authProtected = authVaultFrom(ctx) != nil
+	tsx.authProtected = authVaultIsolated(ctx)
 	if turboFromContext(ctx) && !gateConstantEnvExplicit() {
 		tsx.SetGateConstantStrict(false)
 	}
@@ -664,8 +664,8 @@ func (p *Planner) planOnce(ctx context.Context, taskID int64, as *db.AssetStore,
 	taskDir := ensureRunDir(p.workDir, taskID, 0)
 	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
 	sysBody := plannerSystem(goal, p.workDir, taskDir)
-	if tsx.authProtected {
-		sysBody += authVaultNotice
+	if authVaultFrom(ctx) != nil {
+		sysBody += plannerAuthVaultNoticeFor(ctx)
 	}
 	constraints := ""
 	if p.wantConstraints() {

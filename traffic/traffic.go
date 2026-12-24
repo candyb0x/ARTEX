@@ -244,13 +244,25 @@ type Traffic struct {
 	// protected is set before the proxy is constructed and immutable thereafter.
 	// This avoids upgrading an open connection with snapshots still in flight.
 	protected bool
-	observer  atomic.Pointer[func(ProtectedObservation)]
-	dir       string
-	addr      string
-	db        *sql.DB
-	wmu       sync.Mutex // serializes record() vs DeleteHost (incl. blob GC)
-	seq       atomic.Int64
-	proxy     *mproxy.Proxy
+	// listenerState reports the confirmed lifecycle phase of the proxy listener.
+	listenerState atomic.Int32
+	lifecycle     atomic.Uint64
+	probeNonce    string
+	// privateStorage prevents a vault exchange from being duplicated in
+	// a raw store. Once set it cannot be disabled by detaching an observer.
+	privateStorage atomic.Bool
+	metadataOnly   atomic.Bool
+	caDir          string
+	observer       atomic.Pointer[func(ProtectedObservation)]
+	// authObserver receives allowlisted exchanges for the live vault. Nil
+	// unless the server configured a live extraction pipeline.
+	authObserver atomic.Pointer[AuthObserver]
+	dir          string
+	addr         string
+	db           *sql.DB
+	wmu          sync.Mutex // serializes record() vs DeleteHost (incl. blob GC)
+	seq          atomic.Int64
+	proxy        *mproxy.Proxy
 	// fts reports whether the full-text index is available. False on a driver
 	// build without FTS5: recording and metadata search still work, body search
 	// degrades to unsupported rather than erroring.
@@ -328,17 +340,35 @@ type Traffic struct {
 
 // Open initializes the traffic tree, blob store and SQLite index under dir.
 func Open(dir, addr string) (*Traffic, error) {
-	return openTrafficStore(dir, addr, false)
+	return openTrafficStore(dir, addr, false, false, false)
 }
 
 // OpenProtected starts with an isolated empty index. It neither reads the
 // legacy capture store nor resumes any pending plaintext full-text jobs.
 // Only non-secret observations are delivered, via SetProtectedObserver.
 func OpenProtected(dir, addr string) (*Traffic, error) {
-	return openTrafficStore(dir, addr, true)
+	return openTrafficStore(dir, addr, true, true, false)
 }
 
-func openTrafficStore(dir, addr string, protected bool) (*Traffic, error) {
+// OpenPrivate uses an empty memory index, strict transport verification and
+// no raw recorders. It never opens the normal traffic database or blob tree.
+func OpenPrivate(dir, addr string) (*Traffic, error) {
+	return openTrafficStore(dir, addr, false, true, false)
+}
+
+func (t *Traffic) rawRestricted() bool {
+	return t != nil && (t.protected || t.privateStorage.Load())
+}
+
+// OpenMetadata reuses the recorder's CA, but never opens an index or blob
+// tree containing pre-existing raw traffic.
+func OpenMetadata(dir, addr string) (*Traffic, error) {
+	return openTrafficStore(dir, addr, false, false, true)
+}
+func (t *Traffic) suppressRaw() bool {
+	return t != nil && (t.rawRestricted() || t.metadataOnly.Load())
+}
+func openTrafficStore(dir, addr string, protected, private, metadata bool) (*Traffic, error) {
 	// A symlinked dir or _ca, or a symlinked or hard-linked CA file, would lead
 	// the writes below and go-mitmproxy's own out of dir: refuse it before anything
 	// is created (cakey_unix.go).
@@ -350,7 +380,17 @@ func openTrafficStore(dir, addr string, protected bool) (*Traffic, error) {
 			return nil, err
 		}
 	}
-	if !protected {
+	caDir := dir
+	if metadata {
+		dir = filepath.Clean(dir) + "-metadata"
+		if err := checkCATree(dir); err != nil {
+			return nil, err
+		}
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return nil, err
+		}
+	}
+	if !private {
 		if err := prepareIndex(dir); err != nil {
 			return nil, fmt.Errorf("protect traffic index: %w", err)
 		}
@@ -369,7 +409,7 @@ func openTrafficStore(dir, addr string, protected bool) (*Traffic, error) {
 	// DSN, where initIndex still applies the pragmas to its own connection.
 	index := filepath.Join(dir, "_index", "index.sqlite")
 	dsn := index
-	if protected {
+	if private {
 		dsn = ":memory:"
 	} else if !strings.ContainsRune(index, '?') {
 		dsn = "file:" + index + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
@@ -378,11 +418,14 @@ func openTrafficStore(dir, addr string, protected bool) (*Traffic, error) {
 	if err != nil {
 		return nil, err
 	}
-	if protected {
+	if private {
 		// SQLite :memory: stores are per connection.
 		db.SetMaxOpenConns(1)
 	}
-	t := &Traffic{protected: protected, dir: dir, addr: addr, db: db, closed: make(chan struct{}), snaps: newSnapTable(), captureToken: rand.Text()}
+	t := &Traffic{protected: protected, dir: dir, addr: addr, db: db, closed: make(chan struct{}), snaps: newSnapTable(), captureToken: rand.Text(), probeNonce: rand.Text()}
+	t.privateStorage.Store(private)
+	t.metadataOnly.Store(metadata)
+	t.caDir = caDir
 	if err := t.initIndex(); err != nil {
 		db.Close()
 		return nil, err
@@ -393,21 +436,21 @@ func openTrafficStore(dir, addr string, protected bool) (*Traffic, error) {
 	}
 
 	// Again just before the CA is loaded or created.
-	if err := checkCATree(dir); err != nil {
+	if err := checkCATree(caDir); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("check the MITM CA directory: %w", err)
 	}
 	// The CA is created (if missing) and loaded here, under a verified root, never
 	// by go-mitmproxy: it would write the files by path, following a symlink or a
 	// hard link planted while it generates the key (ca.go).
-	ca, err := loadCA(dir)
+	ca, err := loadCA(caDir)
 	if err != nil {
 		db.Close()
 		return nil, fmt.Errorf("load the MITM CA: %w", err)
 	}
 	p, err := mproxy.NewProxy(&mproxy.Options{
 		Addr:        addr,
-		SslInsecure: !protected,
+		SslInsecure: !private && !metadata,
 		NewCaFunc:   func() (cert.CA, error) { return ca, nil },
 	})
 	if err != nil {
@@ -420,7 +463,7 @@ func openTrafficStore(dir, addr string, protected bool) (*Traffic, error) {
 	// (CACertPath) stays readable: the agents' tools trust it. The key is checked
 	// through a descriptor under dir and never chmodded by path or in place
 	// (cakey_unix.go).
-	if err := restrictCAKey(dir); err != nil {
+	if err := restrictCAKey(caDir); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("restrict the MITM CA key: %w", err)
 	}
@@ -458,6 +501,7 @@ func openTrafficStore(dir, addr string, protected bool) (*Traffic, error) {
 		return !t.tunneling(hostOnly(req.Host))
 	})
 	p.AddAddon(&sink{t: t})
+	p.AddAddon(&listenerProbeAddon{t: t})
 	t.proxy = p
 	t.sweeping.Go(t.sweepSnapshots) // stops on t.closed; Close waits for it
 	return t, nil
@@ -521,7 +565,7 @@ func (t *Traffic) initIndex() error {
 	if err := ensureExchangeRewritesHookColumns(ctx, conn); err != nil {
 		return err
 	}
-	if t.protected {
+	if t.rawRestricted() {
 		return nil
 	}
 	if _, err := conn.ExecContext(ctx, ftsSchema); err != nil {
@@ -538,7 +582,7 @@ func (t *Traffic) initIndex() error {
 // SetTamperHooks atomically swaps the compiled tampering-hook snapshot used by
 // the capture proxy. Passing nil disables hook execution (baseline fast path).
 func (t *Traffic) SetTamperHooks(hs *HookSet) {
-	if t == nil || t.protected {
+	if t == nil || t.suppressRaw() {
 		return
 	}
 	t.tamperHooks.Store(hs)
@@ -668,7 +712,7 @@ func (t *Traffic) SetUpstreamProxy(raw string) error {
 // is atomic; nil clears the rules. A flow already rewritten keeps the snapshot
 // its request saw for its response as well.
 func (t *Traffic) SetRewriteRules(s *rewrite.Set) {
-	if !t.protected {
+	if !t.suppressRaw() {
 		t.rewriteRules.Store(s)
 	}
 }
@@ -703,15 +747,49 @@ func ValidateProxyURL(raw string) (*url.URL, error) {
 // CACertPath returns the PEM CA cert clients must trust to verify HTTPS through
 // the MITM proxy (loadCA writes it here on first start).
 func (t *Traffic) CACertPath() string {
-	return filepath.Join(t.dir, "_ca", "mitmproxy-ca-cert.pem")
+	dir := t.caDir
+	if dir == "" {
+		dir = t.dir
+	}
+	return filepath.Join(dir, "_ca", "mitmproxy-ca-cert.pem")
 }
 
 // Start runs the proxy and returns http.ErrServerClosed when Close stops it.
+// Listening is reported true only after this instance confirms its own
+// randomized probe through the bound listener.
 func (t *Traffic) Start() error {
-	if t.protected {
+	if t.suppressRaw() {
 		installProtectedLogGuard()
 	}
-	return t.proxy.Start()
+	gen := t.lifecycle.Add(1)
+	t.listenerState.Store(listenerStarting)
+	probeCtx, stopProbe := context.WithCancel(context.Background())
+	defer stopProbe()
+	started := make(chan error, 1)
+	go func() { started <- trafficProxyStart(t.proxy) }()
+	probed := make(chan struct{})
+	go func() {
+		defer close(probed)
+		if trafficProbe(t, probeCtx, gen) && t.lifecycle.Load() == gen {
+			t.listenerState.Store(listenerActive)
+		}
+	}()
+	err := <-started
+	stopProbe()
+	<-probed
+	if t.lifecycle.Load() == gen {
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			t.listenerState.Store(listenerFailed)
+		} else {
+			t.listenerState.Store(listenerStopped)
+		}
+	}
+	return err
+}
+
+// Listening reports whether this proxy listener is confirmed serving.
+func (t *Traffic) Listening() bool {
+	return t != nil && t.listenerState.Load() == listenerActive
 }
 
 // Close stops the listeners and waits for background tree reclamation before
@@ -720,6 +798,8 @@ func (t *Traffic) Start() error {
 // it holds a whole minutes-long budget, and finishing it is never worth delaying
 // shutdown for — the next deletion resumes it.
 func (t *Traffic) Close() error {
+	t.lifecycle.Add(1)
+	t.listenerState.Store(listenerStopped)
 	if t.closed != nil {
 		t.closeOnce.Do(func() { close(t.closed) })
 	}
@@ -775,7 +855,7 @@ type sink struct {
 // connection, but only for errors the proxy itself caused — a target that is
 // simply down/filtered would fail without us too, and must stay MITM'd+recorded.
 func (t *Traffic) maybePassthrough(f *mproxy.Flow, err error) {
-	if t.protected {
+	if t.rawRestricted() {
 		return
 	}
 	if err == nil || f == nil || f.Request == nil || f.Request.URL == nil || !proxyCausedErr(err) {
@@ -892,10 +972,16 @@ func (t *Traffic) recordViews(rq requestView, rs responseView, lines []rewrite.T
 }
 
 func (t *Traffic) writeViews(rq requestView, rs responseView, lines []rewrite.TraceLine, taskID string) *ftsJob {
-	if t.protected {
+	if t.rawRestricted() {
 		// Nothing below this boundary may see even a temporary serialized
 		// copy of these views. In particular, skip decompression and spill.
 		return nil
+	}
+	// In metadata-only mode, reduce every exchange through the fixed allowlist
+	// before indexing, spilling or FTS; never fall back to raw persistence.
+	if t.metadataOnly.Load() {
+		rq, rs = metadataViews(rq, rs)
+		lines = nil // rewrite snapshots can contain headers, bodies and URLs
 	}
 	// Decoding a compressed body is CPU work on up to maxIndexBody bytes each;
 	// it runs before the write lock so concurrent records do not wait on it.
@@ -935,6 +1021,10 @@ func (t *Traffic) writeViews(rq requestView, rs responseView, lines []rewrite.Tr
 	// and the error text may carry a value a rule wrote.
 	rewritten, ruleIDs := appliedRules(lines)
 	fail := func(step string, err error) {
+		if t.metadataOnly.Load() {
+			slog.Error("[traffic] failed to record metadata exchange", "step", step, "reason", "storage_error")
+			return
+		}
 		if rewritten {
 			slog.Error("[traffic] failed to record rewritten exchange", "host", host, "step", step, "rules", ruleIDs)
 			return
@@ -1332,7 +1422,7 @@ func (t *Traffic) blobPath(hash string) (string, error) {
 // Streaming matters here: the driver exposes no incremental BLOB API, so keeping
 // large bodies on disk is what lets them be served without loading them whole.
 func (t *Traffic) Blob(hash string) (*os.File, int64, error) {
-	if t.protected {
+	if t.rawRestricted() {
 		return nil, 0, ErrProtectedMode
 	}
 	p, err := t.blobPath(hash)
@@ -1777,7 +1867,7 @@ func (t *Traffic) Meta(id string) (ExchangeMeta, error) {
 // path and are read from the legacy on-disk tree instead, so history stays
 // readable without being migrated.
 func (t *Traffic) Get(id string) (req, resp string, err error) {
-	if t.protected {
+	if t.rawRestricted() {
 		return "", "", ErrProtectedMode
 	}
 	var reqHead, respHead string
@@ -1860,7 +1950,7 @@ func (t *Traffic) Count() (int, error) {
 // blobs are shared across hosts and so are garbage-collected afterwards rather
 // than deleted by host. Returns rows deleted.
 func (t *Traffic) DeleteHost(host string) (int64, error) {
-	if t.protected {
+	if t.rawRestricted() {
 		return 0, ErrProtectedMode
 	}
 	like := "%" + host + "%"
@@ -1906,7 +1996,7 @@ func (t *Traffic) DeleteHost(host string) (int64, error) {
 // bodies were copied into the evidence store when they were bound. Returns the
 // number of exchange rows deleted.
 func (t *Traffic) DeleteOlderThan(cutoffUnix int64) (int64, error) {
-	if t.protected {
+	if t.rawRestricted() {
 		return 0, ErrProtectedMode
 	}
 	if cutoffUnix <= 0 {
@@ -1961,7 +2051,7 @@ func (t *Traffic) DeleteOlderThan(cutoffUnix int64) (int64, error) {
 // Returns the number of exchanges deleted and how many bytes of index the
 // compaction handed back.
 func (t *Traffic) DeleteAll() (deleted int64, reclaimed int64, err error) {
-	if t.protected {
+	if t.rawRestricted() {
 		return 0, 0, ErrProtectedMode
 	}
 	t.wmu.Lock()
@@ -2336,7 +2426,7 @@ func (t *Traffic) StageDeleteHostsExactForArchive(hosts []string, archiveID, tas
 }
 
 func (t *Traffic) stageDeleteHostsExact(hosts []string, archiveID, taskID int64) (*HostDeleteStage, error) {
-	if t.protected {
+	if t.rawRestricted() {
 		return nil, ErrProtectedMode
 	}
 	t.wmu.Lock()
@@ -2397,7 +2487,7 @@ func (t *Traffic) stageDeleteHostsExact(hosts []string, archiveID, taskID int64)
 // SQLite rolls open transactions back on restart, while the supplied callback
 // identifies task archives whose PostgreSQL compaction already committed.
 func (t *Traffic) RecoverHostDeleteStages(archiveCommitted func(int64, int64) (bool, error)) error {
-	if t.protected {
+	if t.rawRestricted() {
 		// No on-disk traffic store is open. Never replay a legacy journal
 		// against the empty in-memory compatibility index.
 		return nil
@@ -2919,7 +3009,7 @@ func normalizeSearchHost(raw string) (host, port string, err error) {
 // Tools exposes traffic lookup to work agents so they query already-captured
 // traffic instead of re-curling the same resource (token + dedup win).
 func (t *Traffic) Tools() []actool.CoreTool {
-	if t.ProtectedMode() {
+	if t.rawRestricted() {
 		return nil
 	}
 	allow := func(context.Context, json.RawMessage, permission.Context) permission.Decision {

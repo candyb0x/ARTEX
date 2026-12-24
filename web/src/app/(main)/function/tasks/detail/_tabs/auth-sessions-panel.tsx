@@ -1,8 +1,8 @@
 "use client";
 
-import { useId, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { type QueryClient, useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { HistoryIcon, LinkIcon, PlusIcon, RefreshCwIcon } from "lucide-react";
 import { toast } from "sonner";
 
@@ -24,23 +24,42 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { t } from "@/i18n";
-import { ApiError } from "@/lib/api";
+import { ApiError, api } from "@/lib/api";
+import { AUTH_CHANGE_EVENT_NAME, auth } from "@/lib/auth";
 import {
   type Custody,
+  decideVaultAcquisition,
+  deleteVaultOrigin,
+  isLiveEntry,
+  isVaultAuthRejection,
+  isVaultConflictError,
+  notifyVaultPendingInvalidated,
   type Observation,
   type SimulationCase,
+  saveVaultOrigin,
   simulationCases,
   type TaskVault,
   taskObservations,
   updateVault,
+  updateVaultPolicy,
+  VAULT_PENDING_INVALIDATE_EVENT,
+  type VaultAcquisition,
   type VaultAction,
   type VaultEntry,
+  type VaultOrigin,
+  type VaultOriginInput,
   validSessionKey,
+  vaultAcquisitions,
   vaultDeadline,
+  vaultDecisionNotice,
+  vaultEditFields,
   vaultEntries,
   vaultEvents,
   vaultLoadFailure,
   vaultMutationNotice,
+  vaultOrigins,
+  vaultPendingAcquisitions,
+  vaultPolicyNotice,
 } from "@/lib/auth-vault";
 import { formatShortDateTime } from "@/lib/format";
 import { POLL, refreshQueries } from "@/lib/query/client";
@@ -159,14 +178,30 @@ function reasonLabel(reason: string) {
       return t("Source unavailable");
     case "BINDING_REQUIRED":
       return t("Unlinked");
-    case "INCONCLUSIVE":
-      return t("Verification inconclusive");
-    case "REQUEST_TIMEOUT":
-      return t("Request timeout");
-    case "VERSION_CHANGED":
-      return t("Version changed");
     case "BUSY":
       return t("please retry later");
+    case "APPROVAL_REQUIRED":
+      return t("Waiting for approval");
+    case "MATERIAL_ROTATED":
+      return t("Credential rotated");
+    case "SUPERSEDED":
+      return t("Replaced by a newer version");
+    case "ASSERTION_MISSING":
+      return t("Verification assertion missing");
+    case "INCONCLUSIVE":
+      return t("Verification inconclusive");
+    case "NETWORK_ERROR":
+      return t("Network error");
+    case "REQUEST_TIMEOUT":
+      return t("Request timeout");
+    case "NOT_YET_VALID":
+      return t("Not yet valid");
+    case "VERSION_CHANGED":
+      return t("Version changed");
+    case "ALIAS_CONFLICT":
+      return t("Task alias already in use");
+    case "ATTEMPT":
+      return t("Verification attempt");
     default:
       return t("unknown");
   }
@@ -179,11 +214,22 @@ function SessionSummary({ entry }: { entry: VaultEntry }) {
         <code className="font-medium text-foreground text-sm">{entry.actor_ref || "–"}</code>
         <Badge variant="secondary">{stateLabel(entry.state)}</Badge>
         <Badge variant="outline">{entry.custody_mode === "reusable" ? t("Reusable") : t("Single task")}</Badge>
+        {entry.reuse_review_required && <Badge variant="secondary">{t("Reuse approval required")}</Badge>}
+        {entry.auth_kind && <Badge variant="outline">{entry.auth_kind}</Badge>}
+        {entry.label && <Badge variant="outline">{entry.label}</Badge>}
         <span className="break-all">
           {entry.origin} · {entry.id.slice(0, 8)}
+          {entry.host ? ` · ${entry.host}` : ""}
         </span>
       </div>
       <div className="flex flex-wrap gap-x-3">
+        {entry.source_kind && (
+          <span>
+            {t("Source")} · {entry.source_kind}
+            {entry.source_ref ? ` (${entry.source_ref})` : ""}
+          </span>
+        )}
+        {entry.extracted_at && <span>{t("Extracted at {time}", { time: date(entry.extracted_at) })}</span>}
         {entry.created_at && (
           <span>
             {t("Created at")} · {date(entry.created_at)}
@@ -203,11 +249,13 @@ function SessionSummary({ entry }: { entry: VaultEntry }) {
         {!entry.ended_at && <span>{t("Recheck by {time}", { time: date(entry.verification_due_at) })}</span>}
         <span>{t("Expires at {time}", { time: date(entry.credential_expires_at) })}</span>
         {!entry.ended_at && <span>{t("Keep until {time}", { time: date(vaultDeadline(entry)) })}</span>}
-        <span>
-          {entry.login_until
-            ? t("Login expires at {time}", { time: date(entry.login_until) })
-            : t("Legacy identity without a login link")}
-        </span>
+        {!isLiveEntry(entry) && (
+          <span>
+            {entry.login_until
+              ? t("Login expires at {time}", { time: date(entry.login_until) })
+              : t("Legacy identity without a login link")}
+          </span>
+        )}
       </div>
     </div>
   );
@@ -234,12 +282,21 @@ export function vaultDecisionCopy(action: Decision, destructive = false): [strin
     case "bind":
       return [
         t("Link to this task"),
-        t("Allow this task to read the simulated profile until {time}.", {
-          time: date(vaultDeadline(action.entry)),
-        }),
+        isLiveEntry(action.entry)
+          ? t("Allow this task to use this vault session until {time}.", {
+              time: date(vaultDeadline(action.entry)),
+            })
+          : t("Allow this task to read the simulated profile until {time}.", {
+              time: date(vaultDeadline(action.entry)),
+            }),
       ];
     case "verify":
-      return [t("Verify identity"), t("This checks the simulated identity for all linked tasks.")];
+      return [
+        t("Verify identity"),
+        isLiveEntry(action.entry)
+          ? t("Check the stored credential against the operator verification contract.")
+          : t("This checks the simulated identity for all linked tasks."),
+      ];
     case "simulate":
       return [
         t("Simulate response"),
@@ -255,6 +312,17 @@ export function vaultDecisionCopy(action: Decision, destructive = false): [strin
       return [t("Pause"), t("All linked tasks will lose access until verification.")];
     case "revoke":
       return [t("Revoke for all tasks"), t("All linked tasks will permanently lose access to this identity.")];
+    case "verify_entry":
+      return [t("Verify"), t("Check the stored credential against the operator verification contract.")];
+    case "edit_entry":
+      return action.confirm_reuse
+        ? [
+            t("Approve reuse"),
+            t("Approve version {version} for other tasks? This approval ends when the version changes.", {
+              version: String(action.entry.material_version),
+            }),
+          ]
+        : [t("Update entry"), t("Update the entry label or custody scope.")];
   }
 }
 
@@ -357,7 +425,7 @@ function EntryHistory({ taskId, entryId }: { taskId: string; entryId: string }) 
     queryFn: ({ signal }) => vaultEvents(entryId, signal),
     ...poll,
   });
-  if (events.isError) return <VaultError error={events.error} retry={() => void events.refetch()} />;
+  if (events.isError) return <VaultError retry={() => void events.refetch()} />;
   if (events.isPending) return <Skeleton className="h-10 w-full" />;
   if (!events.data.length) return <p className="text-muted-foreground text-xs">{t("No data")}</p>;
   return (
@@ -400,11 +468,12 @@ function useVaultChanges(taskId: string | null) {
     submitGuard.current = true;
     change.mutate(action);
   };
-  return { submit, decision, setDecision, refresh, busy: change.isPending };
+  return { change, submit, decision, setDecision, refresh, busy: change.isPending };
 }
 
 export function AuthSessionsPanel({ taskId, vault }: { taskId: string; vault: TaskVault }) {
-  const { submit, decision, setDecision, refresh, busy } = useVaultChanges(taskId);
+  const { change, submit, decision, setDecision, refresh, busy } = useVaultChanges(taskId);
+  const live = vault.live === true || vault.synthetic === false;
   const key = queryKeys.authVault(taskId);
   const observations = useQuery({
     queryKey: [...key, "observations"],
@@ -417,10 +486,12 @@ export function AuthSessionsPanel({ taskId, vault }: { taskId: string; vault: Ta
       <Card>
         <CardHeader>
           <CardTitle className="flex flex-wrap items-center gap-2">
-            {t("Authentication sessions")} <Badge variant="outline">{t("Simulation")}</Badge>
+            {t("Authentication sessions")} <Badge variant="outline">{live ? t("Live") : t("Simulation")}</Badge>
           </CardTitle>
           <CardDescription>
-            {t("Only simulated identities are available. No real credentials or external requests are used.")}
+            {live
+              ? t("Real credentials extracted from authorized proxy traffic. Secret values are never displayed.")
+              : t("Only simulated identities are available. No real credentials or external requests are used.")}
           </CardDescription>
           <CardAction>
             <Button
@@ -464,7 +535,7 @@ export function AuthSessionsPanel({ taskId, vault }: { taskId: string; vault: Ta
                         {t("Verify identity")}
                       </Button>
                     )}
-                    {session.can_verify && session.usable && (
+                    {session.can_verify && session.usable && !live && (
                       <Button
                         size="sm"
                         variant="outline"
@@ -490,9 +561,13 @@ export function AuthSessionsPanel({ taskId, vault }: { taskId: string; vault: Ta
           ))}
           {vault.protected === false ? (
             <p className="text-muted-foreground text-xs">
-              {t(
-                "Normal recording remains separate. Workers with linked simulations cannot read saved accounts or traffic.",
-              )}
+              {live
+                ? t(
+                    "Live sessions are server-controlled; plaintext credentials are never shown or written to transcripts.",
+                  )
+                : t(
+                    "Normal recording remains separate. Workers with linked simulations cannot read saved accounts or traffic.",
+                  )}
             </p>
           ) : (
             <div className="flex flex-wrap items-center gap-2">
@@ -500,7 +575,7 @@ export function AuthSessionsPanel({ taskId, vault }: { taskId: string; vault: Ta
                 aria-label={t("Passive observations")}
                 checked={vault.observations_enabled}
                 disabled={busy || !vault.can_manage}
-                onCheckedChange={(enabled) => submit({ kind: "observe", enabled })}
+                onCheckedChange={(enabled) => change.mutate({ kind: "observe", enabled })}
               />
               <span>{t("Passive observations")}</span>
               <span className="text-muted-foreground text-xs">
@@ -525,20 +600,31 @@ export function AuthSessionsPanel({ taskId, vault }: { taskId: string; vault: Ta
         </CardContent>
       </Card>
 
+      {live && vault.can_manage && <LiveTaskControls taskId={taskId} vault={vault} busy={busy} />}
+
       {vault.can_manage && (
         <Card>
           <CardHeader>
             <CardTitle>{t("Session vault")}</CardTitle>
             <CardDescription>
-              {t("Link an identity separately for each task. Tasks can only read the simulated profile.")}{" "}
-              {t("New identities stop working in all linked tasks when this login ends.")}
+              {live ? (
+                t(
+                  "Link a vault session separately for each task. It can be used only within the approved origin and task scope.",
+                )
+              ) : (
+                <>
+                  {t("Link an identity separately for each task. Tasks can only read the simulated profile.")}{" "}
+                  {t("New identities stop working in all linked tasks when this login ends.")}
+                </>
+              )}
             </CardDescription>
           </CardHeader>
           <VaultInventory
             taskId={taskId}
             busy={busy}
             setDecision={setDecision}
-            enroll={(mode) => submit({ kind: "enroll", mode })}
+            onEdit={submit}
+            enroll={live ? undefined : (mode) => submit({ kind: "enroll", mode })}
           />
         </Card>
       )}
@@ -551,10 +637,16 @@ export function AuthSessionsPanel({ taskId, vault }: { taskId: string; vault: Ta
 
 export function OwnerVaultPanel({
   ended,
+  live = false,
+  canManageOrigins = true,
+  proxyAddr,
   onRefresh,
   refreshLabel,
 }: {
   ended: boolean;
+  live?: boolean;
+  canManageOrigins?: boolean;
+  proxyAddr?: string;
   onRefresh?: () => Promise<void> | void;
   refreshLabel?: string;
 }) {
@@ -568,6 +660,8 @@ export function OwnerVaultPanel({
   };
   return (
     <div className="grid min-w-0 gap-4">
+      {live && !ended && canManageOrigins && proxyAddr && <VaultProxySetupCard proxyAddr={proxyAddr} />}
+      {live && !ended && canManageOrigins && <PendingVaultAcquisitionsCard />}
       <Card>
         <CardHeader>
           <CardTitle>{ended ? t("Ended sessions in the last 30 days") : t("Current sessions")}</CardTitle>
@@ -586,11 +680,19 @@ export function OwnerVaultPanel({
             </Button>
           </CardAction>
         </CardHeader>
-        <VaultInventory key={String(ended)} taskId={null} ended={ended} busy={busy} setDecision={setDecision} />
+        <VaultInventory
+          key={String(ended)}
+          taskId={null}
+          ended={ended}
+          busy={busy}
+          setDecision={setDecision}
+          onEdit={submit}
+        />
         {!ended && decision && (
           <DecisionDialog action={decision} close={() => setDecision(null)} accept={submit} busy={busy} />
         )}
       </Card>
+      {live && !ended && canManageOrigins && <VaultOriginsCard />}
     </div>
   );
 }
@@ -601,12 +703,14 @@ function VaultInventory({
   busy,
   setDecision,
   enroll,
+  onEdit,
 }: {
   taskId: string | null;
   ended?: boolean;
   busy: boolean;
   setDecision: (action: Decision) => void;
   enroll?: (mode: Custody) => void;
+  onEdit?: (action: Decision) => void;
 }) {
   const [mode, setMode] = useState<Custody>("task_only");
   const [history, setHistory] = useState("");
@@ -637,7 +741,7 @@ function VaultInventory({
           </Button>
         </div>
       )}
-      {entries.isError && <VaultError error={entries.error} retry={() => void entries.refetch()} />}
+      {entries.isError && <VaultError retry={() => void entries.refetch()} />}
       {entries.isPending && <Skeleton className="h-16 w-full" />}
       {entries.isSuccess && entries.data.pages.every((page) => page.entries.length === 0) && (
         <span className="text-muted-foreground">{t("No data")}</span>
@@ -663,6 +767,42 @@ function VaultInventory({
                   ) : (
                     entry.reason !== "REVOKED" && <Badge variant="outline">{reasonLabel(entry.reason)}</Badge>
                   ))}
+                {isLiveEntry(entry) &&
+                  !ended &&
+                  !entry.ended_at &&
+                  ["pending", "stale", "verified"].includes(entry.state) && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={busy}
+                      onClick={() => setDecision({ kind: "verify_entry", entry })}
+                    >
+                      {t("Verify")}
+                    </Button>
+                  )}
+                {isLiveEntry(entry) &&
+                  onEdit &&
+                  entry.reuse_review_required &&
+                  entry.custody_mode === "reusable" &&
+                  !ended &&
+                  !entry.ended_at &&
+                  entry.state === "verified" && (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={busy}
+                      onClick={() =>
+                        setDecision({
+                          kind: "edit_entry",
+                          entry,
+                          custody_mode: "reusable",
+                          confirm_reuse: true,
+                        })
+                      }
+                    >
+                      {t("Approve reuse")}
+                    </Button>
+                  )}
                 <Button
                   variant="ghost"
                   size="sm"
@@ -693,6 +833,14 @@ function VaultInventory({
                   </div>
                 )}
               </div>
+              {taskId === null &&
+                onEdit &&
+                isLiveEntry(entry) &&
+                !ended &&
+                !entry.ended_at &&
+                ["pending", "verified", "stale", "suspended"].includes(entry.state) && (
+                  <LiveCustody entry={entry} busy={busy} onEdit={onEdit} />
+                )}
               {history === entry.id && <EntryHistory taskId={scope} entryId={entry.id} />}
             </div>
           ))}
@@ -707,5 +855,804 @@ function VaultInventory({
         </Button>
       )}
     </CardContent>
+  );
+}
+
+export function LiveCustody({
+  entry,
+  busy,
+  onEdit,
+}: {
+  entry: VaultEntry;
+  busy: boolean;
+  onEdit: (action: Decision) => void;
+}) {
+  const [mode, setMode] = useState<Custody>(entry.custody_mode);
+  const [taskId, setTaskId] = useState("");
+  const [label, setLabel] = useState(entry.label ?? "");
+  useEffect(() => {
+    if (entry.revision >= 0) {
+      setTaskId("");
+      setMode(entry.custody_mode);
+      setLabel(entry.label ?? "");
+    }
+  }, [entry.revision, entry.custody_mode, entry.label]);
+  const changes = vaultEditFields(entry, label, mode, taskId);
+  return (
+    <div className="flex flex-wrap items-center gap-2 text-xs">
+      <Input
+        className="w-40"
+        aria-label={t("Label")}
+        placeholder={t("Label")}
+        maxLength={128}
+        value={label}
+        onChange={(e) => setLabel(e.target.value)}
+      />
+      <span className="text-muted-foreground">{t("Custody")}</span>
+      <NativeSelect
+        aria-label={t("Custody")}
+        value={mode}
+        disabled={busy}
+        onChange={(e) => setMode(e.target.value as Custody)}
+      >
+        <NativeSelectOption value="reusable">{t("Reusable")}</NativeSelectOption>
+        <NativeSelectOption value="task_only">{t("This task only")}</NativeSelectOption>
+      </NativeSelect>
+      {mode === "task_only" && (
+        <Input
+          className="w-28"
+          inputMode="numeric"
+          placeholder={t("Task ID")}
+          value={taskId}
+          onChange={(e) => setTaskId(e.target.value)}
+        />
+      )}
+      <Button
+        size="sm"
+        variant="outline"
+        disabled={busy || changes === null}
+        onClick={() => {
+          if (changes) onEdit({ kind: "edit_entry", entry, ...changes });
+        }}
+      >
+        {t("Apply")}
+      </Button>
+    </div>
+  );
+}
+
+function abortable<T>(signal: AbortSignal, promise: Promise<T>): Promise<T> {
+  if (signal.aborted) return Promise.reject(new DOMException("Aborted", "AbortError"));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      signal.removeEventListener("abort", onAbort);
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        if (signal.aborted) reject(new DOMException("Aborted", "AbortError"));
+        else resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+function clearVaultQueryData(client: QueryClient, queryKey: readonly unknown[]) {
+  const query = client.getQueryCache().find({ queryKey, exact: true });
+  if (query) query.setState({ data: undefined, dataUpdatedAt: 0, dataUpdateCount: 0 });
+}
+
+function useVaultPendingAcquisitions(
+  queryKey: readonly unknown[],
+  fetchPage: (
+    signal: AbortSignal,
+    cursor: string,
+  ) => Promise<{ acquisitions: VaultAcquisition[]; total: number; next?: string }>,
+) {
+  const client = useQueryClient();
+  const [keys, setKeys] = useState<Record<string, string>>({});
+  const [identity, setIdentity] = useState(() => auth.getToken() ?? "");
+  const [submitBlockedError, setSubmitBlockedError] = useState<unknown | null>(null);
+  const [staleRowIds, setStaleRowIds] = useState<Set<string>>(() => new Set());
+  const identityRef = useRef(identity);
+  const epochRef = useRef(0);
+  const scopeKeyRef = useRef(JSON.stringify(queryKey));
+
+  useEffect(() => {
+    const nextScopeKey = JSON.stringify(queryKey);
+    if (scopeKeyRef.current !== nextScopeKey) {
+      scopeKeyRef.current = nextScopeKey;
+      epochRef.current++;
+      setSubmitBlockedError(null);
+      setStaleRowIds((prev) => (prev.size ? new Set() : prev));
+      setKeys((prev) => (Object.keys(prev).length ? {} : prev));
+    }
+  }, [queryKey]);
+
+  useEffect(() => {
+    const sync = () => setIdentity(auth.getToken() ?? "");
+    const onStorage = (event: StorageEvent) => {
+      if (!event.key || event.key === "artex_token") sync();
+    };
+    window.addEventListener(AUTH_CHANGE_EVENT_NAME, sync);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener(AUTH_CHANGE_EVENT_NAME, sync);
+      window.removeEventListener("storage", onStorage);
+    };
+  }, []);
+
+  const list = useInfiniteQuery({
+    queryKey,
+    queryFn: async ({ signal, pageParam }) => {
+      const fetchEpoch = epochRef.current;
+      const fetchIdentity = identityRef.current;
+      const page = await abortable(signal, fetchPage(signal, pageParam));
+      if (signal.aborted || fetchEpoch !== epochRef.current || fetchIdentity !== identityRef.current) {
+        throw new DOMException("Stale pending acquisition response discarded", "AbortError");
+      }
+      setSubmitBlockedError(null);
+      setStaleRowIds((prev) => (prev.size ? new Set() : prev));
+      return page;
+    },
+    initialPageParam: "",
+    getNextPageParam: (last) => last.next || undefined,
+    ...poll,
+  });
+
+  useEffect(() => {
+    if (!list.isError) return;
+    setKeys((prev) => (Object.keys(prev).length ? {} : prev));
+    setStaleRowIds((prev) => (prev.size ? new Set() : prev));
+    void client.cancelQueries({ queryKey, exact: true }, { revert: false });
+    clearVaultQueryData(client, queryKey);
+  }, [list.isError, client, queryKey]);
+
+  useEffect(() => {
+    if (identityRef.current === identity) return;
+    identityRef.current = identity;
+    epochRef.current++;
+    setSubmitBlockedError(null);
+    setStaleRowIds((prev) => (prev.size ? new Set() : prev));
+    setKeys((prev) => (Object.keys(prev).length ? {} : prev));
+    void client.cancelQueries({ queryKey, exact: true }, { revert: false });
+    void client.resetQueries({ queryKey, exact: true });
+  }, [identity, client, queryKey]);
+
+  useEffect(() => {
+    const onInvalidate = (event: Event) => {
+      const detail = (event as CustomEvent<{ denied?: boolean; unauthorized?: boolean }>).detail;
+      if (!detail?.denied && !detail?.unauthorized) return;
+      epochRef.current++;
+      setKeys((prev) => (Object.keys(prev).length ? {} : prev));
+      setStaleRowIds((prev) => (prev.size ? new Set() : prev));
+      void client.cancelQueries({ queryKey, exact: true }, { revert: false });
+      clearVaultQueryData(client, queryKey);
+    };
+    window.addEventListener(VAULT_PENDING_INVALIDATE_EVENT, onInvalidate);
+    return () => window.removeEventListener(VAULT_PENDING_INVALIDATE_EVENT, onInvalidate);
+  }, [client, queryKey]);
+
+  useEffect(() => {
+    return () => {
+      epochRef.current++;
+      void client.cancelQueries({ queryKey, exact: true }, { revert: false });
+      client.removeQueries({ queryKey, exact: true });
+    };
+  }, [client, queryKey]);
+
+  const handleDecisionError = (error: unknown, rowId: string) => {
+    toast.error(vaultErrorMessage(error));
+    if (isVaultAuthRejection(error)) {
+      const unauthorized = vaultLoadFailure(error).kind === "unauthorized";
+      epochRef.current++;
+      setSubmitBlockedError(error);
+      setKeys({});
+      setStaleRowIds(new Set());
+      void client.cancelQueries({ queryKey, exact: true }, { revert: false });
+      clearVaultQueryData(client, queryKey);
+      notifyVaultPendingInvalidated({ denied: !unauthorized, unauthorized });
+      return;
+    }
+    if (isVaultConflictError(error)) {
+      setStaleRowIds((prev) => {
+        const next = new Set(prev);
+        next.add(rowId);
+        return next;
+      });
+      setKeys((prev) => {
+        if (!(rowId in prev)) return prev;
+        const next = { ...prev };
+        delete next[rowId];
+        return next;
+      });
+    }
+  };
+
+  const handleDecisionSettled = (error: unknown) => {
+    if (error && vaultLoadFailure(error).kind === "unauthorized") {
+      return;
+    }
+    if (!error) {
+      notifyVaultPendingInvalidated();
+    }
+    void refreshQueries(client, { queryKey: ["authVault"] });
+  };
+
+  const activeError = submitBlockedError ?? (list.isError ? list.error : null);
+  const hasError = activeError !== null;
+  const success = !hasError && list.isSuccess && Boolean(list.data);
+  const pages = success ? (list.data?.pages ?? []) : [];
+  const pending = success ? pages.flatMap((page) => page.acquisitions) : [];
+  const total = success && pages.length ? pages[pages.length - 1].total : 0;
+  const retry = () => {
+    epochRef.current++;
+    setSubmitBlockedError(null);
+    setStaleRowIds((prev) => (prev.size ? new Set() : prev));
+    setKeys((prev) => (Object.keys(prev).length ? {} : prev));
+    void client.resetQueries({ queryKey, exact: true });
+  };
+  return {
+    list,
+    keys,
+    setKeys,
+    pending,
+    total,
+    success,
+    hasError,
+    activeError,
+    staleRowIds,
+    handleDecisionError,
+    handleDecisionSettled,
+    retry,
+  };
+}
+
+export function LiveTaskControls({ taskId, vault, busy }: { taskId: string; vault: TaskVault; busy: boolean }) {
+  const client = useQueryClient();
+  const [auto, setAuto] = useState(vault.auto_bind_vault_scope === true);
+  const [revision, setRevision] = useState(vault.policy_revision ?? 0);
+  const decideGuard = useRef(false);
+  const policyGuard = useRef(false);
+  const queryKey = useMemo(() => [...queryKeys.authVault(taskId), "acquisitions", "pending"], [taskId]);
+  const {
+    list,
+    keys,
+    setKeys,
+    pending,
+    total,
+    success,
+    hasError,
+    activeError,
+    staleRowIds,
+    handleDecisionError,
+    handleDecisionSettled,
+    retry,
+  } = useVaultPendingAcquisitions(queryKey, (signal, cursor) =>
+    vaultAcquisitions(taskId, signal, { pendingOnly: true, cursor }),
+  );
+  useEffect(() => {
+    setAuto(vault.auto_bind_vault_scope === true);
+    setRevision(vault.policy_revision ?? 0);
+  }, [vault.auto_bind_vault_scope, vault.policy_revision]);
+  const decide = useMutation({
+    mutationFn: ({ id, approve, key }: { id: string; approve: boolean; key?: string }) =>
+      decideVaultAcquisition(taskId, id, approve, key?.trim() || undefined),
+    onSuccess: (data, vars) => {
+      const notice = vaultDecisionNotice(data);
+      if (notice.kind === "success") {
+        toast.success(notice.message);
+        setKeys((prev) => {
+          if (!(vars.id in prev)) return prev;
+          const next = { ...prev };
+          delete next[vars.id];
+          return next;
+        });
+      } else {
+        toast.error(notice.message);
+      }
+    },
+    onError: (error, vars) => handleDecisionError(error, vars.id),
+    onSettled: (_data, error) => {
+      decideGuard.current = false;
+      handleDecisionSettled(error);
+    },
+  });
+  const submitDecide = (vars: { id: string; approve: boolean; key?: string }) => {
+    if (decideGuard.current || decide.isPending || hasError || staleRowIds.has(vars.id)) return;
+    decideGuard.current = true;
+    decide.mutate(vars);
+  };
+  const policy = useMutation({
+    mutationFn: (enabled: boolean) => updateVaultPolicy(taskId, enabled, revision),
+    onSuccess: (data) => {
+      const notice = vaultPolicyNotice(data);
+      if (notice.kind === "success" && data) {
+        toast.success(notice.message);
+        setAuto(data.auto_bind_vault_scope === true);
+        setRevision(data.revision as number);
+      } else {
+        toast.error(notice.message);
+      }
+      void refreshQueries(client, { queryKey: ["authVault"] });
+    },
+    onError: (error) => toast.error(vaultErrorMessage(error)),
+    onSettled: () => {
+      policyGuard.current = false;
+      void refreshQueries(client, { queryKey: ["authVault"] });
+    },
+  });
+  const submitPolicy = (enabled: boolean) => {
+    if (policyGuard.current || policy.isPending) return;
+    policyGuard.current = true;
+    policy.mutate(enabled);
+  };
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2">
+          {t("Agent requests")}
+          {total > 0 && <Badge variant="outline">{total}</Badge>}
+        </CardTitle>
+        <CardDescription>
+          {t("When automatic binding is off, Agent session requests wait for operator approval.")}
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="grid gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <Switch
+            aria-label={t("Auto-bind vault sessions")}
+            checked={auto}
+            disabled={busy || policy.isPending}
+            onCheckedChange={submitPolicy}
+          />
+          <span>{t("Auto-bind vault sessions")}</span>
+          <span className="text-muted-foreground text-xs">
+            {t("Allow this task to bind verified reusable sessions for approved hosts without another approval.")}
+          </span>
+        </div>
+        {hasError && <VaultError error={activeError} retry={retry} />}
+        {!hasError && list.isPending && <Skeleton className="h-5 w-full" />}
+        {success && pending.length === 0 && (
+          <span className="text-muted-foreground text-xs">{t("No pending requests")}</span>
+        )}
+        {success &&
+          pending.map((a) => {
+            const rowDisabled = decide.isPending || staleRowIds.has(a.id);
+            return (
+              <div key={a.id} className="flex flex-wrap items-center gap-2 border-t pt-2 text-xs">
+                <code>{a.session_key}</code>
+                <span className="break-all">
+                  {a.origin} · {a.host}
+                </span>
+                <span className="text-muted-foreground">{a.actor_ref ? a.actor_ref : t("Unverified")}</span>
+                {a.can_decide === true ? (
+                  <>
+                    <Input
+                      className="w-36"
+                      aria-label={t("Task alias")}
+                      placeholder={t("Task alias")}
+                      maxLength={64}
+                      disabled={rowDisabled}
+                      value={keys[a.id] ?? ""}
+                      onChange={(e) => setKeys((prev) => ({ ...prev, [a.id]: e.target.value }))}
+                    />
+                    <div className="ml-auto flex gap-1">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={rowDisabled}
+                        onClick={() => submitDecide({ id: a.id, approve: true, key: keys[a.id] })}
+                      >
+                        {t("Approve")}
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={rowDisabled}
+                        onClick={() => submitDecide({ id: a.id, approve: false })}
+                      >
+                        {t("Deny")}
+                      </Button>
+                    </div>
+                  </>
+                ) : (
+                  <span className="ml-auto text-muted-foreground">{t("Read-only")}</span>
+                )}
+              </div>
+            );
+          })}
+        {success && list.hasNextPage && (
+          <Button size="sm" variant="outline" disabled={list.isFetching} onClick={() => void list.fetchNextPage()}>
+            {t("Load more")}
+          </Button>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
+const emptyOrigin: VaultOriginInput = {
+  origin: "",
+  host_only: false,
+  auth_headers: "",
+  ignore_cookies: "",
+  verify_url: "",
+  verify_method: "GET",
+  verify_status: 200,
+  verify_body_path: "",
+  verify_expected: "",
+  verify_ttl_seconds: 300,
+  auto_verify: false,
+};
+
+function originToInput(o: VaultOrigin): VaultOriginInput {
+  return {
+    origin: o.origin,
+    host_only: o.host_only,
+    auth_headers: o.auth_headers,
+    ignore_cookies: o.ignore_cookies,
+    verify_url: o.verify_url,
+    verify_method: o.verify_method,
+    verify_status: o.verify_status,
+    verify_body_path: o.verify_body_path,
+    verify_expected: o.verify_expected,
+    verify_ttl_seconds: o.verify_ttl_seconds,
+    auto_verify: o.auto_verify,
+  };
+}
+
+export function VaultOriginsCard({ initialEditing = null }: { initialEditing?: VaultOrigin | null } = {}) {
+  const client = useQueryClient();
+  const query = useQuery({
+    queryKey: [...queryKeys.authVault("owner"), "origins"],
+    queryFn: ({ signal }) => vaultOrigins(signal),
+    ...poll,
+  });
+  const [form, setForm] = useState<VaultOriginInput>(() =>
+    initialEditing ? originToInput(initialEditing) : emptyOrigin,
+  );
+  const [editing, setEditing] = useState<VaultOrigin | null>(initialEditing);
+  const [statusText, setStatusText] = useState(() => (initialEditing ? String(initialEditing.verify_status) : "200"));
+  const [ttlText, setTtlText] = useState(() => (initialEditing ? String(initialEditing.verify_ttl_seconds) : "300"));
+  const patch = (p: Partial<VaultOriginInput>) => setForm((f) => ({ ...f, ...p }));
+  const save = useMutation({
+    mutationFn: () => saveVaultOrigin(form, editing ?? undefined),
+    onSuccess: () => {
+      setEditing(null);
+      setForm(emptyOrigin);
+      setStatusText("200");
+      setTtlText("300");
+      toast.success(t("Saved"));
+      void refreshQueries(client, { queryKey: ["authVault"] });
+    },
+    onError: (error) => toast.error(vaultErrorMessage(error)),
+  });
+  const remove = useMutation({
+    mutationFn: (o: VaultOrigin) => deleteVaultOrigin(o),
+    onSuccess: () => {
+      toast.success(t("Saved"));
+      void refreshQueries(client, { queryKey: ["authVault"] });
+    },
+    onError: (error) => toast.error(vaultErrorMessage(error)),
+  });
+  const origins = query.data?.origins ?? [];
+  const edit = (o: VaultOrigin) => {
+    setEditing(o);
+    setStatusText(String(o.verify_status));
+    setTtlText(String(o.verify_ttl_seconds));
+    setForm(originToInput(o));
+  };
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>{t("Allowed origins")}</CardTitle>
+        <CardDescription>
+          {t(
+            "Origin allowlist controls which proxy traffic may be extracted into the vault. Verification contracts confirm a stored credential against a read-only same-origin endpoint.",
+          )}
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="grid gap-3">
+        {query.isError && <VaultError retry={() => void query.refetch()} />}
+        {query.isPending && <Skeleton className="h-10 w-full" />}
+        {query.isSuccess && origins.length === 0 && (
+          <p className="text-muted-foreground text-xs">{t("No origins configured.")}</p>
+        )}
+        {origins.map((o: VaultOrigin) => (
+          <div key={o.id} className="flex flex-wrap items-center gap-2 border-t pt-2 text-xs">
+            <code className="text-foreground">{o.origin}</code>
+            {o.host_only && <Badge variant="outline">{t("Host only")}</Badge>}
+            {o.auto_verify && <Badge variant="secondary">{t("Auto verify")}</Badge>}
+            {o.verify_url && (
+              <span className="break-all text-muted-foreground">
+                {o.verify_method} {o.verify_url} → {o.verify_status}
+              </span>
+            )}
+            <div className="ml-auto flex gap-1">
+              <Button size="sm" variant="ghost" onClick={() => edit(o)}>
+                {t("Edit")}
+              </Button>
+              <Button size="sm" variant="ghost" disabled={remove.isPending} onClick={() => remove.mutate(o)}>
+                {t("Delete")}
+              </Button>
+            </div>
+          </div>
+        ))}
+        <div className="grid gap-2 border-t pt-3 sm:grid-cols-2">
+          <div className="grid gap-1 text-xs">
+            {t("Origin or host")}
+            <Input
+              placeholder="https://app.example.test"
+              value={form.origin}
+              disabled={editing !== null}
+              onChange={(e) => patch({ origin: e.target.value })}
+            />
+          </div>
+          <div className="flex items-center gap-2 pt-4 text-xs">
+            <Switch
+              aria-label={t("Host only")}
+              checked={form.host_only}
+              onCheckedChange={(v) => patch({ host_only: v })}
+            />
+            <span>{t("Host only")}</span>
+          </div>
+          <div className="grid gap-1 text-xs">
+            {t("Verification URL")}
+            <Input
+              placeholder="https://app.example.test/me"
+              value={form.verify_url}
+              onChange={(e) => patch({ verify_url: e.target.value })}
+            />
+          </div>
+          <div className="grid gap-1 text-xs">
+            {t("Verification method")}
+            <NativeSelect value={form.verify_method} onChange={(e) => patch({ verify_method: e.target.value })}>
+              <NativeSelectOption value="GET">GET</NativeSelectOption>
+            </NativeSelect>
+          </div>
+          <div className="grid gap-1 text-xs">
+            {t("Expected status")}
+            <Input
+              type="text"
+              inputMode="numeric"
+              value={statusText}
+              onChange={(e) => {
+                const v = e.target.value;
+                setStatusText(v);
+                if (/^\d+$/.test(v)) patch({ verify_status: Number(v) });
+              }}
+              onBlur={() => {
+                if (!/^\d+$/.test(statusText)) setStatusText(String(form.verify_status));
+              }}
+            />
+          </div>
+          <div className="grid gap-1 text-xs">
+            {t("Subject JSON path")}
+            <Input
+              placeholder="user.email"
+              value={form.verify_body_path}
+              onChange={(e) => patch({ verify_body_path: e.target.value })}
+            />
+          </div>
+          <div className="grid gap-1 text-xs">
+            {t("Expected subject")}
+            <Input
+              placeholder={t("Optional for multi-account JSON")}
+              value={form.verify_expected}
+              onChange={(e) => patch({ verify_expected: e.target.value })}
+            />
+          </div>
+          <div className="grid gap-1 text-xs">
+            {t("Ignored cookies")}
+            <Input
+              placeholder="_ga, csrf_token"
+              value={form.ignore_cookies}
+              onChange={(e) => patch({ ignore_cookies: e.target.value })}
+            />
+          </div>
+          <div className="grid gap-1 text-xs">
+            {t("Auth headers")}
+            <Input
+              placeholder="X-API-Key"
+              value={form.auth_headers}
+              onChange={(e) => patch({ auth_headers: e.target.value })}
+            />
+          </div>
+          <div className="grid gap-1 text-xs">
+            {t("Verification TTL (seconds)")}
+            <Input
+              type="text"
+              inputMode="numeric"
+              value={ttlText}
+              onChange={(e) => {
+                const v = e.target.value;
+                setTtlText(v);
+                if (/^\d+$/.test(v)) patch({ verify_ttl_seconds: Number(v) });
+              }}
+              onBlur={() => {
+                if (!/^\d+$/.test(ttlText)) setTtlText(String(form.verify_ttl_seconds));
+              }}
+            />
+          </div>
+          <div className="flex items-center gap-2 pt-4 text-xs">
+            <Switch
+              aria-label={t("Auto verify")}
+              checked={form.auto_verify}
+              onCheckedChange={(v) => patch({ auto_verify: v })}
+            />
+            <span>{t("Auto verify")}</span>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button size="sm" disabled={save.isPending || !form.origin.trim()} onClick={() => save.mutate()}>
+            {editing ? t("Save") : t("Add origin")}
+          </Button>
+          {editing && (
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => {
+                setEditing(null);
+                setForm(emptyOrigin);
+                setStatusText("200");
+                setTtlText("300");
+              }}
+            >
+              {t("Clear")}
+            </Button>
+          )}
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+function VaultProxySetupCard({ proxyAddr }: { proxyAddr: string }) {
+  const download = useMutation({
+    mutationFn: () => api.downloadVaultProxyCA(),
+    onError: (error) => toast.error(vaultErrorMessage(error)),
+  });
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>{t("Proxy & CA setup")}</CardTitle>
+        <CardDescription>
+          {t(
+            "Forward authorized browser or proxy traffic through this address and trust its CA certificate to extract sessions for allowed origins.",
+          )}
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="flex flex-wrap items-center gap-3 text-xs">
+        <span className="text-muted-foreground">{t("Proxy address")}:</span>
+        <code className="rounded bg-muted px-2 py-1 text-foreground">{proxyAddr}</code>
+        <Button size="sm" variant="outline" disabled={download.isPending} onClick={() => download.mutate()}>
+          {t("Download CA certificate")}
+        </Button>
+      </CardContent>
+    </Card>
+  );
+}
+
+export function PendingVaultAcquisitionsCard() {
+  const decideGuard = useRef(false);
+  const queryKey = useMemo(() => [...queryKeys.authVault("owner"), "pendingAcquisitions"], []);
+  const {
+    list,
+    keys,
+    setKeys,
+    pending,
+    total,
+    success,
+    hasError,
+    activeError,
+    staleRowIds,
+    handleDecisionError,
+    handleDecisionSettled,
+    retry,
+  } = useVaultPendingAcquisitions(queryKey, (signal, cursor) => vaultPendingAcquisitions(signal, cursor));
+  const decide = useMutation({
+    mutationFn: ({ taskId, id, approve, key }: { taskId: number; id: string; approve: boolean; key?: string }) =>
+      decideVaultAcquisition(String(taskId), id, approve, key?.trim() || undefined),
+    onSuccess: (data, vars) => {
+      const notice = vaultDecisionNotice(data);
+      if (notice.kind === "success") {
+        toast.success(notice.message);
+        setKeys((prev) => {
+          if (!(vars.id in prev)) return prev;
+          const next = { ...prev };
+          delete next[vars.id];
+          return next;
+        });
+      } else {
+        toast.error(notice.message);
+      }
+    },
+    onError: (error, vars) => handleDecisionError(error, vars.id),
+    onSettled: (_data, error) => {
+      decideGuard.current = false;
+      handleDecisionSettled(error);
+    },
+  });
+  const submitDecide = (vars: { taskId: number; id: string; approve: boolean; key?: string }) => {
+    if (decideGuard.current || decide.isPending || hasError || staleRowIds.has(vars.id)) return;
+    decideGuard.current = true;
+    decide.mutate(vars);
+  };
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2">
+          {t("Pending agent requests")}
+          {total > 0 && <Badge variant="outline">{total}</Badge>}
+        </CardTitle>
+        <CardDescription>{t("Requests raised by tasks waiting for operator approval.")}</CardDescription>
+      </CardHeader>
+      <CardContent className="grid gap-3">
+        {hasError && <VaultError error={activeError} retry={retry} />}
+        {!hasError && list.isPending && <Skeleton className="h-8 w-full" />}
+        {success && pending.length === 0 && (
+          <span className="text-muted-foreground text-xs">{t("No pending requests")}</span>
+        )}
+        {success &&
+          pending.map((a) => {
+            const rowDisabled = decide.isPending || staleRowIds.has(a.id);
+            return (
+              <div key={a.id} className="flex flex-wrap items-center gap-2 border-t pt-2 text-xs">
+                <Badge variant="outline">#{a.task_id}</Badge>
+                <code>{a.session_key}</code>
+                <span className="break-all">
+                  {a.origin} · {a.host}
+                </span>
+                <span className="text-muted-foreground">{a.actor_ref ? a.actor_ref : t("Unverified")}</span>
+                {a.can_decide === true ? (
+                  <>
+                    <Input
+                      className="w-36"
+                      aria-label={t("Task alias")}
+                      placeholder={t("Task alias")}
+                      maxLength={64}
+                      disabled={rowDisabled}
+                      value={keys[a.id] ?? ""}
+                      onChange={(e) => setKeys((prev) => ({ ...prev, [a.id]: e.target.value }))}
+                    />
+                    <div className="ml-auto flex gap-1">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={rowDisabled}
+                        onClick={() => submitDecide({ taskId: a.task_id, id: a.id, approve: true, key: keys[a.id] })}
+                      >
+                        {t("Approve")}
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={rowDisabled}
+                        onClick={() => submitDecide({ taskId: a.task_id, id: a.id, approve: false })}
+                      >
+                        {t("Deny")}
+                      </Button>
+                    </div>
+                  </>
+                ) : (
+                  <span className="ml-auto text-muted-foreground">{t("Read-only")}</span>
+                )}
+              </div>
+            );
+          })}
+        {success && list.hasNextPage && (
+          <Button size="sm" variant="outline" disabled={list.isFetching} onClick={() => void list.fetchNextPage()}>
+            {t("Load more")}
+          </Button>
+        )}
+      </CardContent>
+    </Card>
   );
 }

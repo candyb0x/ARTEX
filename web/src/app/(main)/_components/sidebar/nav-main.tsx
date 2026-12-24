@@ -41,6 +41,8 @@ import type {
   NavMainParentItem,
 } from "@/navigation/sidebar/sidebar-items";
 
+import { VaultPendingBadge } from "./vault-pending-badge";
+
 interface NavMainProps {
   readonly items: readonly NavGroup[];
 }
@@ -237,10 +239,16 @@ function InterceptPendingBadge() {
   }, []);
   if (count === 0) return null;
   return (
-    <SidebarMenuBadge className="flex h-4.5 min-w-[18px] items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-semibold leading-none text-white shadow-sm ring-1 ring-amber-400/40">
+    <SidebarMenuBadge className="flex h-4.5 min-w-[18px] items-center justify-center rounded-full bg-amber-500 px-1 font-semibold text-[10px] text-white leading-none shadow-sm ring-1 ring-amber-400/40">
       {count > 99 ? "99+" : count}
     </SidebarMenuBadge>
   );
+}
+
+function NavLinkTrailingBadge({ item }: { item: NavMainLinkItem }) {
+  if (item.id === "approvals") return <InterceptPendingBadge />;
+  if (item.id === "auth-vault") return <VaultPendingBadge />;
+  return <NavItemBadge badge={item.badge} />;
 }
 
 function NavLinkItem({ item, isActive, showIconFallback }: NavLinkItemProps) {
@@ -257,7 +265,7 @@ function NavLinkItem({ item, isActive, showIconFallback }: NavLinkItemProps) {
           <span>{item.title}</span>
         </Link>
       </SidebarMenuButton>
-      {item.id === "approvals" ? <InterceptPendingBadge /> : <NavItemBadge badge={item.badge} />}
+      <NavLinkTrailingBadge item={item} />
     </SidebarMenuItem>
   );
 }

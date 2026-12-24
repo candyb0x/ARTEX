@@ -25,7 +25,7 @@ func (s *Server) handle(mux *apiMux, pattern string, p perm.Perm, h http.Handler
 		panic("server: route " + pattern + " registered without a permission")
 	}
 	mux.perms[pattern] = p
-	if s.m != nil && s.m.vault.protectsInstance() && hiddenInVault(pattern) {
+	if s.m != nil && s.m.vault.hideRoute(pattern) {
 		h = func(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusForbidden, "unavailable in protected mode")
 		}

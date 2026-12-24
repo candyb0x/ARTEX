@@ -26,7 +26,7 @@ func (t *ToolSet) saveTaskCredential() actool.CoreTool {
 			"note":     str("optional context, e.g. which registration flow created it"),
 		}, "domain", "username", "password"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
-			if t.authProtected || authVaultFrom(ctx) != nil {
+			if t.authProtected || authVaultIsolated(ctx) {
 				return actool.Errorf("Static credentials are disabled in protected mode"), nil
 			}
 			var a struct {
@@ -69,7 +69,7 @@ func (t *ToolSet) listTaskCredentials() actool.CoreTool {
 		"List this task's test accounts: user-declared accounts (e.g. program-provided aliases; a user-declared entry with an empty password means: register an account on that domain with a strong password, then record it via save_task_credential) plus accounts recorded by earlier runs. Check this BEFORE registering a new account, and use matching entries for authenticated testing.",
 		obj(map[string]any{}),
 		func(ctx context.Context, _ json.RawMessage) (actool.Result, error) {
-			if t.authProtected || authVaultFrom(ctx) != nil {
+			if t.authProtected || authVaultIsolated(ctx) {
 				return actool.Errorf("Static credentials are disabled in protected mode"), nil
 			}
 			if t.ts == nil {

@@ -43,10 +43,13 @@ func (m *Manager) withVault(ctx context.Context, task, claim string) context.Con
 	}
 	// Keep real accounts and the offline tools separate. A simulation only
 	// opts in the workers of tasks with an explicit, live test binding.
-	if !m.vault.protectsInstance() && len(run.aliases) == 0 {
+	if !m.vault.protectsInstance() && !m.vault.live && len(run.aliases) == 0 {
 		return ctx
 	}
 	run.claim = claim
+	if m.vault.live {
+		return agent.WithLiveAuthVault(ctx, run)
+	}
 	return agent.WithAuthVault(ctx, run)
 }
 func (v *vaultService) scope(ctx context.Context, id int64) (*vaultRun, error) {
@@ -54,7 +57,8 @@ func (v *vaultService) scope(ctx context.Context, id int64) (*vaultRun, error) {
 	defer cancel()
 	rows, err := v.pg.QueryContext(ctx, `SELECT t.auth_epoch,b.session_key,b.id::text
  FROM tasks t LEFT JOIN task_auth_sessions b ON b.task_id=t.id AND b.revoked_at IS NULL AND b.binding_until>now()
- WHERE t.id=$1 AND t.deleted_at IS NULL AND t.archived_at IS NULL`, id)
+ AND EXISTS (SELECT 1 FROM auth_vault_entries e WHERE e.id=b.entry_id AND (e.source_kind<>'synthetic')=$2)
+ WHERE t.id=$1 AND t.deleted_at IS NULL AND t.archived_at IS NULL`, id, v.live)
 	if err != nil {
 		return nil, err
 	}
@@ -95,10 +99,11 @@ func (r *vaultRun) ListAuthSessions(ctx context.Context, id int64) ([]agent.Auth
 	}
 	out := []agent.AuthSessionSummary{}
 	for _, b := range list {
-		if r.aliases[b.Key] != b.BindingID {
+		if r.aliasOf(b.Key) != b.BindingID {
 			continue
 		}
-		out = append(out, agent.AuthSessionSummary{SessionKey: b.Key, Verified: b.State == "verified", Usable: b.Usable, Reason: b.Reason, UsableUntil: b.UseUntil})
+		out = append(out, agent.AuthSessionSummary{SessionKey: b.Key, Verified: b.State == "verified", Usable: b.Usable, Reason: b.Reason, UsableUntil: b.UseUntil,
+			Origin: b.Origin, Host: b.Host, AuthKind: b.AuthKind, ActorRef: b.Actor, State: b.State, Live: b.Live()})
 	}
 	return out, tx.Commit()
 }
@@ -151,7 +156,7 @@ func (r *vaultRun) ReadSyntheticProfile(ctx context.Context, ri agent.RunInfo, k
 	if err != nil {
 		return result, err
 	}
-	if r.aliases[key] == "" {
+	if r.aliasOf(key) == "" {
 		return finish("BINDING_REQUIRED")
 	}
 	now := time.Now().UTC()
@@ -162,8 +167,11 @@ func (r *vaultRun) ReadSyntheticProfile(ctx context.Context, ri agent.RunInfo, k
 	if err != nil {
 		return result, err
 	}
-	if r.aliases[key] != b.BindingID {
+	if r.aliasOf(key) != b.BindingID {
 		return finish("VERSION_CHANGED")
+	}
+	if b.Live() {
+		return finish("OPERATION_DENIED")
 	}
 	c.eid = b.ID
 	_, manage, err := r.v.access(ctx, tx, b.Grantor, t.ID)

@@ -150,7 +150,7 @@ func (s *Server) runClaimedTaskArchiveJob(job *pgdb.TaskArchive) (runErr error) 
 }
 
 func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
-	if s.m.vault.protectsInstance() {
+	if s.m.vault.restrictsRaw() {
 		return errors.New("raw archives unavailable in protected mode")
 	}
 	if s.archiveStoreErr != nil {
@@ -301,11 +301,12 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 	delete(s.taskAgents, taskID)
 	s.taskAgentMu.Unlock()
 	s.m.forgetTask(taskID, job.TaskID)
+	s.m.vault.invalidateExtractCache()
 	return nil
 }
 
 func (s *Server) restoreTaskArchive(job *pgdb.TaskArchive) (runErr error) {
-	if s.m.vault.protectsInstance() {
+	if s.m.vault.restrictsRaw() {
 		return errors.New("raw archives unavailable in protected mode")
 	}
 	if err := s.validateStoredArchive(job.ArchivePath); err != nil {
@@ -449,6 +450,7 @@ func (s *Server) restoreTaskArchivePayload(job *pgdb.TaskArchive, snapshot *pgdb
 }
 
 func (s *Server) loadRestoredTask(taskID int64) {
+	s.m.vault.invalidateExtractCache()
 	id := strconv.FormatInt(taskID, 10)
 	var restored *Task
 	for _, task := range s.m.LoadExisting() {

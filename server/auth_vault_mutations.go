@@ -47,7 +47,13 @@ func (c *vaultCall) decode(dst any) error {
 	return nil
 }
 func (c *vaultCall) change() (vaultResponse, error) {
-	ok := vaultResponse{"ok": true, "synthetic": true}
+	if handled, reply, err := c.changeLive(); handled {
+		return reply, err
+	}
+	if handled, reply, err := c.changeLiveCore(); handled {
+		return reply, err
+	}
+	ok := vaultResponse{"ok": true, "synthetic": !c.service.live}
 	switch c.action {
 	case "observe":
 		if !c.service.protectsInstance() {
@@ -69,6 +75,9 @@ func (c *vaultCall) change() (vaultResponse, error) {
 		}
 		return ok, err
 	case "enroll":
+		if c.service.live {
+			return nil, vaultError{409, "CHANNEL_UNSUPPORTED"}
+		}
 		var p struct {
 			Mode string `json:"custody_mode"`
 		}
@@ -100,6 +109,9 @@ func (c *vaultCall) change() (vaultResponse, error) {
 		if c.revision != b.Revision {
 			return nil, staleVault
 		}
+		if b.Live() != c.service.live {
+			return nil, missingVault
+		}
 		if c.action == "detach" {
 			_, err = c.tx.ExecContext(c.ctx, "UPDATE task_auth_sessions SET revoked_at=now() WHERE task_id=$1 AND id=$2", c.task.ID, c.bid)
 			return ok, err
@@ -108,16 +120,28 @@ func (c *vaultCall) change() (vaultResponse, error) {
 			return nil, deniedVault
 		}
 		if c.action == "simulate" {
+			if b.Live() {
+				return nil, vaultError{409, "CHANNEL_UNSUPPORTED"}
+			}
 			return c.simulate(b, simulation.Scenario)
 		}
 		if c.action != "verify" {
 			return nil, deniedVault
+		}
+		if b.Live() {
+			// Live binding verification is handled by vaultVerifyRoute outside
+			// this transaction; never fall back to the offline fixture check.
+			return nil, vaultError{409, "CHANNEL_UNSUPPORTED"}
 		}
 		return c.verify(b)
 	}
 	e, err := db.VaultEntry(c.ctx, c.tx, c.eid, c.user, true, c.now)
 	if err != nil {
 		return nil, err
+	}
+	liveMode := c.service != nil && c.service.live
+	if e.Live() != liveMode {
+		return nil, missingVault
 	}
 	if c.revision != e.Revision {
 		return nil, staleVault
@@ -168,7 +192,7 @@ type vaultBindRequest struct {
 
 func (c *vaultCall) bind() (vaultResponse, error) {
 	var p vaultBindRequest
-	if c.decode(&p) != nil || !vaultUUID(p.ID) || !av.ValidKey(p.Key) || p.Policy != 1 || len(p.Operations) != 1 || p.Operations[0] != av.Operation || len(p.Tools) != 1 || p.Tools[0] != av.Tool {
+	if c.decode(&p) != nil || !vaultUUID(p.ID) || !av.ValidKey(p.Key) || p.Policy != 1 || len(p.Operations) != 1 || len(p.Tools) != 1 {
 		return nil, invalidVault
 	}
 	e, err := db.VaultEntry(c.ctx, c.tx, p.ID, c.user, true, c.now)
@@ -178,9 +202,31 @@ func (c *vaultCall) bind() (vaultResponse, error) {
 	if c.revision != e.Revision || p.Version != e.Version {
 		return nil, staleVault
 	}
+	syntheticPair := p.Operations[0] == av.Operation && p.Tools[0] == av.Tool
+	livePair := p.Operations[0] == av.LiveOperation && p.Tools[0] == av.LiveTool
+	liveMode := c.service != nil && c.service.live
+	if e.Live() != liveMode {
+		return nil, missingVault
+	}
+	if e.Live() {
+		if !livePair {
+			return nil, invalidVault
+		}
+	} else if !syntheticPair {
+		return nil, invalidVault
+	}
 	c.eid = e.ID
 	now := c.now
 	e.Project(c.task, now)
+	if e.Live() {
+		allowed, err := c.service.allowedInTask(c.ctx, c.tx, c.task, e)
+		if err != nil {
+			return nil, err
+		}
+		if !allowed {
+			return nil, vaultError{409, "SCOPE_DENIED"}
+		}
+	}
 	if !e.CanBind {
 		return nil, vaultError{409, e.Reason}
 	}
@@ -205,7 +251,7 @@ func (c *vaultCall) bind() (vaultResponse, error) {
 			return nil, conflictVault
 		}
 	}
-	return vaultResponse{"binding_id": id, "synthetic": true, "binding_until": p.Until}, err
+	return vaultResponse{"binding_id": id, "synthetic": !e.Live(), "binding_until": p.Until}, err
 }
 
 // A bound synthetic session and its independently checked local assertion

@@ -126,7 +126,7 @@ func objectProperty(parent map[string]any, key string) map[string]any {
 }
 
 func (s *Server) agentFindingTrafficAccess(ctx context.Context, id int64, write bool) error {
-	if s.m.vault.protectsInstance() {
+	if s.m.vault.restrictsRaw() {
 		return fmt.Errorf("traffic evidence unavailable in protected mode")
 	}
 	if id <= 0 {

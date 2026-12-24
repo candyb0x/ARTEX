@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
@@ -39,6 +40,7 @@ import (
 	"github.com/Autumn-27/norma/llm"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/norma/transcript"
+	"github.com/google/uuid"
 )
 
 // BuildVersion is the backend application version, injected from cmd/artex at
@@ -46,15 +48,26 @@ import (
 // Defaults to "dev" for local builds. Exposed to the frontend via GET /api/health.
 var BuildVersion = "dev"
 
+// Task creation test seams. Production leaves these nil.
+var (
+	taskCreateLaunchHook       func(*Server, *Task, string, bool)
+	taskCreateBeforeLaunchHook func(*Task) error
+	taskCreateBeforeMarkHook   func(*Task) error
+	taskCreateResponseHook     func(*Task) error
+
+	errSimulatedCrashNoRelease = errors.New("simulated crash without release")
+	errLaunchClaimLost         = errors.New("task launch claim expired or superseded")
+)
+
 // Server exposes the ARTEX backend over a JSON HTTP API for the shadcn/ui
 // frontend.
 type Server struct {
-	vaultMaint    *vaultMaintenance // retention sweep when the vault is off
 	dreamer       *dreamerService
 	dnslogService dnslogService
 	m             *Manager
 	engine        *Engine
 	ctx           context.Context
+	vaultMaint    *vaultMaintenance // retention sweep when the vault is off
 
 	proxyChecks sync.Map // ids of the proxy pool entries being checked
 
@@ -109,6 +122,17 @@ type Server struct {
 	// scheduler tick and an HTTP settings change / task creation can't both count
 	// free slots off the same snapshot and over-promote past the limit.
 	concMu sync.Mutex
+
+	taskCreateMu    sync.Mutex
+	taskCreateLocks map[string]*sync.Mutex
+	instanceID      string
+	// Per-server task creation fencing configuration and test hooks (zero in production).
+	taskCreateLeaseDuration    time.Duration
+	taskCreateRecoveryInterval time.Duration
+	taskCreateBeforeLaunchFn   func(*Task, string, int64) error
+	taskCreateLaunchFn         func(*Server, *Task, string, bool, *db.TaskCreateRequest, string, int64) error
+	taskCreateBeforeMarkFn     func(*Task, string, int64) error
+	taskCreateResponseFn       func(*Task) error
 
 	readyPG readyCache
 
@@ -223,7 +247,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	if err != nil {
 		log.Fatalf("[auth] JWT key: %v", err)
 	}
-	s := &Server{m: m, engine: NewEngine(m), ctx: ctx, skillDir: skillDir, jwtKey: key, chatBusy: map[string]bool{},
+	s := &Server{m: m, engine: NewEngine(m), ctx: ctx, skillDir: skillDir, jwtKey: key, instanceID: uuid.NewString(), chatBusy: map[string]bool{},
 		chatCancel: map[string]context.CancelCauseFunc{}, triggerQ: map[string][]triggeredRun{},
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{},
 		profChatAgents: map[int64]*agent.ChatAgent{},
@@ -338,11 +362,12 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 			log.Printf("[retester] seed: %v", err)
 		}
 		go s.evidenceStore().RunGC(s.ctx)
-		if !m.vault.protectsInstance() {
+		if !m.vault.restrictsRaw() {
 			go s.runTrafficRetention(s.ctx)
 		}
 		s.seedPythonInterpreter()     // custom script tool: detect the python interpreter at boot and store it (only when empty)
 		go newScheduler(s).Run(s.ctx) // P3 trigger scheduling (scheduled/finding/goal events), custom agents only
+		go s.runTaskCreateRecoveryLoop(s.ctx)
 		// Vulnerability IM push delivery engine. Sits beside the Scheduler but independent: push latency demands (3s)
 		// differ from the triggers' business cadence, and neither's failures drag the other down — a stuck push must not affect agent triggers.
 		go newNotifier(s).Run(s.ctx)
@@ -2019,7 +2044,8 @@ type createTaskReq struct {
 	InterceptRules []taskInterceptRuleReq `json:"intercept_rules,omitempty"`
 	// Credentials: test accounts declared at creation (#3). An empty password means
 	// "agent generates": the agent registers that account and records it back.
-	Credentials []taskCredentialReq `json:"credentials,omitempty"`
+	Credentials        []taskCredentialReq `json:"credentials,omitempty"`
+	AutoBindVaultScope *bool               `json:"auto_bind_vault_scope,omitempty"`
 }
 
 type taskCredentialReq struct {
@@ -2062,6 +2088,21 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	var autoBindPolicy *bool
+	var vaultPolicyActor int64
+	if req.AutoBindVaultScope != nil && *req.AutoBindVaultScope {
+		if s.m == nil || s.m.vault == nil || !s.m.vault.enabled || !s.m.vault.live {
+			writeErr(w, 409, "AUTO_BIND_UNAVAILABLE: auto_bind_vault_scope requires a live session vault")
+			return
+		}
+		p, ok := requestPrincipal(r)
+		if !ok || p.UserID <= 0 || p.Method == AuthLegacyToken || !s.m.vault.isAdmin(p.UserID) {
+			writeErr(w, 403, "ACCESS_DENIED: vault administrator required for auto_bind_vault_scope")
+			return
+		}
+		autoBindPolicy = req.AutoBindVaultScope
+		vaultPolicyActor = p.UserID
+	}
 	if req.TimeoutSeconds < 0 {
 		req.TimeoutSeconds = 0
 	}
@@ -2099,7 +2140,30 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
-	t, err := s.m.CreateTaskWithOptions(req.Description, req.Goal, db.TaskCreateOptions{
+	var createReq *db.TaskCreateRequest
+	if rawKey := strings.TrimSpace(r.Header.Get("Idempotency-Key")); rawKey != "" {
+		keyID, perr := uuid.Parse(rawKey)
+		if perr != nil || keyID == uuid.Nil || rawKey != keyID.String() {
+			writeErr(w, 400, "invalid Idempotency-Key")
+			return
+		}
+		p, ok := requestPrincipal(r)
+		if !ok || p.UserID <= 0 {
+			writeErr(w, 401, "authentication required for Idempotency-Key")
+			return
+		}
+		canonical, merr := json.Marshal(req)
+		if merr != nil {
+			writeErr(w, 400, "invalid request body")
+			return
+		}
+		digest := sha256.Sum256(canonical)
+		createReq = &db.TaskCreateRequest{
+			UserID: p.UserID, Scope: "task_create", RequestID: rawKey, Digest: digest[:],
+			SeedFirstIntent: req.SeedFirstIntent != nil && *req.SeedFirstIntent,
+		}
+	}
+	opts := db.TaskCreateOptions{
 		Name: strings.TrimSpace(req.Name), CategoryID: req.CategoryID,
 		SourceTaskIDs: sourceIDs, CompanyIDs: req.CompanyIDs, LLMProfileIDs: req.LLMProfileIDs,
 		TimeoutSeconds: req.TimeoutSeconds, PlanHeartbeatSeconds: req.PlanHeartbeatSeconds, PlanQuietMode: req.PlanQuietMode,
@@ -2112,8 +2176,22 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		TargetGate:          req.TargetGate,
 		Turbo:               req.Turbo == nil || *req.Turbo,
 		TurboChangedBy:      s.approver(r), TurboClientIP: clientIP(r, s.trustedProxies),
-	})
+		AutoBindVaultScope: autoBindPolicy,
+		VaultPolicyActor:   vaultPolicyActor,
+		CreateRequest:      createReq,
+	}
+	var t *Task
+	var replayed bool
+	if createReq != nil {
+		t, replayed, err = s.m.CreateTaskIdempotent(req.Description, req.Goal, opts)
+	} else {
+		t, err = s.m.CreateTaskWithOptions(req.Description, req.Goal, opts)
+	}
 	if err != nil {
+		if errors.Is(err, db.ErrTaskCreateConflict) {
+			writeErr(w, 409, "IDEMPOTENCY_CONFLICT: Idempotency-Key was already used with a different request")
+			return
+		}
 		if errors.Is(err, db.ErrTaskCategoryInvalid) || errors.Is(err, db.ErrTaskCategoryNotFound) {
 			writeErr(w, 400, "task category not found or invalid")
 			return
@@ -2129,7 +2207,9 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	log.Printf("[task] created task #%s description=%q goal=%q", t.ID, req.Description, req.Goal)
+	if !replayed {
+		log.Printf("[task] created task #%s description=%q goal=%q", t.ID, req.Description, req.Goal)
+	}
 	// Task credentials (#3): rows land after the task row commits; a bad entry
 	// fails the whole request so the UI never shows a half-configured task.
 	if len(req.Credentials) > 0 {
@@ -2146,11 +2226,310 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	}
 	// Shared post-create flow (seed + seed intent + background goal decomposition + engine.Run), reusing the same launchTask as spawn_task.
 	// launchTask is async internally and never blocks the UI — goal decomposition visibly proceeds in the background.
-	if !s.launchTask(t, req.Description+" "+req.Goal, req.SeedFirstIntent != nil && *req.SeedFirstIntent) {
-		writeTaskLaunchUnconfirmed(w, t.ID)
-		return
+	seedText := req.Description + " " + req.Goal
+	seedFirst := req.SeedFirstIntent != nil && *req.SeedFirstIntent
+	if createReq == nil {
+		if !s.launchTask(t, seedText, seedFirst) {
+			writeTaskLaunchUnconfirmed(w, t.ID)
+			return
+		}
+	} else {
+		if err := s.finalizeTaskCreateWithContext(r.Context(), createReq, t, seedText, seedFirst, true); err != nil {
+			if errors.Is(err, db.ErrTaskLaunchUnconfirmed) {
+				writeTaskLaunchUnconfirmed(w, t.ID)
+				return
+			}
+			writeErr(w, 500, "TASK_LAUNCH_PENDING: task committed but scheduling failed; retry with the same Idempotency-Key: "+err.Error())
+			return
+		}
+		if replayed {
+			w.Header().Set("Idempotent-Replayed", "true")
+		}
+		respHook := s.taskCreateResponseFn
+		if respHook == nil {
+			respHook = taskCreateResponseHook
+		}
+		if respHook != nil {
+			if err := respHook(t); err != nil {
+				writeErr(w, 500, "TASK_CREATED_RESPONSE_LOST: task committed; retry with the same Idempotency-Key: "+err.Error())
+				return
+			}
+		}
 	}
 	writeJSON(w, 201, taskDTO(t, s.resolvedTaskStatus(t)))
+}
+
+func (s *Server) taskCreateLock(key string) *sync.Mutex {
+	s.taskCreateMu.Lock()
+	defer s.taskCreateMu.Unlock()
+	if s.taskCreateLocks == nil {
+		s.taskCreateLocks = map[string]*sync.Mutex{}
+	}
+	lock := s.taskCreateLocks[key]
+	if lock == nil {
+		lock = &sync.Mutex{}
+		s.taskCreateLocks[key] = lock
+	}
+	return lock
+}
+
+func (s *Server) serverInstanceID() string {
+	s.taskCreateMu.Lock()
+	defer s.taskCreateMu.Unlock()
+	if s.instanceID == "" {
+		s.instanceID = uuid.NewString()
+	}
+	return s.instanceID
+}
+
+func (s *Server) taskCreateLease() time.Duration {
+	if s != nil && s.taskCreateLeaseDuration > 0 {
+		return s.taskCreateLeaseDuration
+	}
+	return 2 * time.Minute
+}
+
+func (s *Server) taskCreateRecoveryMaxWait() time.Duration {
+	if s != nil && s.taskCreateRecoveryInterval > 0 {
+		return s.taskCreateRecoveryInterval
+	}
+	return 5 * time.Second
+}
+
+// runTaskCreateRecoveryLoop scans immediately on startup and continues
+// re-checking after in-flight leases expire so a task claimed by a crashed
+// instance before this server started is automatically recovered without
+// client retry.
+func (s *Server) runTaskCreateRecoveryLoop(ctx context.Context) {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.recoverPendingTaskCreates()
+	for {
+		maxWait := s.taskCreateRecoveryMaxWait()
+		delay := maxWait
+		if next, hasImmediate, err := s.m.pg.NextRecoverableTaskCreateWait(); err == nil {
+			if hasImmediate {
+				delay = 25 * time.Millisecond
+				if maxWait < delay {
+					delay = maxWait
+				}
+			} else if next > 0 {
+				delay = next + 15*time.Millisecond
+				if delay > maxWait {
+					delay = maxWait
+				}
+			}
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+			s.recoverPendingTaskCreates()
+		}
+	}
+}
+
+// recoverPendingTaskCreates scans committed idempotent task creations whose
+// launch is pending or whose DB-clock launching lease has expired, and
+// completes or settles each one at most once without preempting active peers.
+func (s *Server) recoverPendingTaskCreates() {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	items, err := s.m.pg.ListRecoverableTaskCreateLaunches()
+	if err != nil {
+		log.Printf("[tasks] pending create recovery query failed: %v", err)
+		return
+	}
+	for _, item := range items {
+		t, err := s.m.EnsureTaskLoaded(item.TaskID)
+		if err != nil || t == nil {
+			continue
+		}
+		req := item.Req
+		if err := s.finalizeTaskCreateWithContext(context.Background(), &req, t, t.Description+" "+t.Goal, item.SeedFirstIntent, false); err != nil {
+			log.Printf("[tasks] pending create recovery failed for task #%s: %v", t.ID, err)
+		}
+	}
+}
+
+// finalizeTaskCreate schedules a committed task at most once per idempotency
+// record using DB-clock lease claims, monotonic attempt fencing, and durable
+// dispatch acceptance deduplication.
+func (s *Server) finalizeTaskCreate(req *db.TaskCreateRequest, t *Task, seedText string, seedFirst bool) error {
+	return s.finalizeTaskCreateWithContext(context.Background(), req, t, seedText, seedFirst, true)
+}
+
+func (s *Server) finalizeTaskCreateWithContext(ctx context.Context, req *db.TaskCreateRequest, t *Task, seedText string, seedFirst bool, waitInFlight bool) error {
+	key := fmt.Sprintf("%d:%s:%s", req.UserID, req.Scope, req.RequestID)
+	lock := s.taskCreateLock(key)
+	lock.Lock()
+	defer lock.Unlock()
+	expected, _ := strconv.ParseInt(t.ID, 10, 64)
+	owner := s.serverInstanceID()
+	lease := s.taskCreateLease()
+
+	var attempt int64
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		claimed, state, gotAttempt, err := s.m.pg.ClaimTaskCreateLaunch(req, expected, owner, lease)
+		if err != nil {
+			return err
+		}
+		if state == "launched" {
+			return nil
+		}
+		if claimed {
+			attempt = gotAttempt
+			break
+		}
+		if !waitInFlight {
+			// Another live instance holds an unexpired lease; never preempt.
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("task launch already in progress")
+		}
+		timer := time.NewTimer(15 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		_, curState, expired, statusErr := s.m.pg.TaskCreateLaunchStatus(req)
+		if statusErr != nil {
+			return statusErr
+		}
+		if curState == "launched" {
+			return nil
+		}
+		if curState == "unconfirmed" {
+			return db.ErrTaskLaunchUnconfirmed
+		}
+		if curState == "pending" || expired {
+			continue
+		}
+	}
+
+	reconcileLostClaim := func() error {
+		_, curState, err := s.m.pg.TaskCreateLaunchState(req)
+		if err != nil {
+			return err
+		}
+		if curState == "launched" {
+			return nil
+		}
+		if curState == "unconfirmed" {
+			return db.ErrTaskLaunchUnconfirmed
+		}
+		return errLaunchClaimLost
+	}
+
+	preCheck, err := s.m.pg.VerifyTaskCreateLaunchClaim(req, expected, owner, attempt)
+	if err != nil {
+		_, _ = s.m.pg.ReleaseTaskCreateLaunchClaim(req, expected, owner, attempt)
+		return err
+	}
+	if preCheck.AlreadyLaunched {
+		return nil
+	}
+	if preCheck.StaleClaim {
+		return reconcileLostClaim()
+	}
+	if preCheck.AlreadyDispatched {
+		marked, err := s.m.pg.MarkTaskCreateLaunched(req, expected, owner, attempt)
+		if err != nil {
+			return err
+		}
+		if !marked {
+			return reconcileLostClaim()
+		}
+		return nil
+	}
+
+	if s.taskCreateBeforeLaunchFn != nil {
+		if err := s.taskCreateBeforeLaunchFn(t, owner, attempt); err != nil {
+			if !errors.Is(err, errSimulatedCrashNoRelease) {
+				_, _ = s.m.pg.ReleaseTaskCreateLaunchClaim(req, expected, owner, attempt)
+			}
+			return err
+		}
+	} else if taskCreateBeforeLaunchHook != nil {
+		if err := taskCreateBeforeLaunchHook(t); err != nil {
+			if !errors.Is(err, errSimulatedCrashNoRelease) {
+				_, _ = s.m.pg.ReleaseTaskCreateLaunchClaim(req, expected, owner, attempt)
+			}
+			return err
+		}
+	}
+
+	received := false
+	if s.taskCreateLaunchFn != nil {
+		if err := s.taskCreateLaunchFn(s, t, seedText, seedFirst, req, owner, attempt); err != nil {
+			if errors.Is(err, errLaunchClaimLost) {
+				return reconcileLostClaim()
+			}
+			return err
+		}
+		received = true
+	} else {
+		acc, err := s.m.pg.AcceptTaskCreateLaunch(req, expected, owner, attempt)
+		if err != nil {
+			return err
+		}
+		if acc.AlreadyLaunched {
+			return nil
+		}
+		if acc.StaleClaim {
+			return reconcileLostClaim()
+		}
+		if acc.Accepted {
+			if taskCreateLaunchHook != nil {
+				taskCreateLaunchHook(s, t, seedText, seedFirst)
+				received = true
+			} else {
+				received = s.launchTask(t, seedText, seedFirst)
+			}
+		}
+	}
+
+	// Persist acknowledgement only after the consumer returns successfully.
+	// Recovery must not promote a bare reservation to a successful launch.
+	if received {
+		ok, err := s.m.pg.ConfirmTaskDispatch(req, expected, owner, attempt)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return reconcileLostClaim()
+		}
+	}
+
+	if s.taskCreateBeforeMarkFn != nil {
+		if err := s.taskCreateBeforeMarkFn(t, owner, attempt); err != nil {
+			return err
+		}
+	} else if taskCreateBeforeMarkHook != nil {
+		if err := taskCreateBeforeMarkHook(t); err != nil {
+			return err
+		}
+	}
+
+	marked, err := s.m.pg.MarkTaskCreateLaunched(req, expected, owner, attempt)
+	if err != nil {
+		return err
+	}
+	if !marked {
+		return reconcileLostClaim()
+	}
+	return nil
 }
 
 func (s *Server) validateTaskProfileIDs(ids []int64) error {
@@ -2549,6 +2928,9 @@ func (s *Server) taskScopeAdd(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	if s.m != nil && s.m.vault != nil {
+		s.m.vault.invalidateExtractCache()
+	}
 	writeJSON(w, 200, ts)
 }
 
@@ -2577,6 +2959,9 @@ func (s *Server) taskScopeDelete(w http.ResponseWriter, r *http.Request) {
 	if !deleted {
 		writeErr(w, 404, "scope row not found")
 		return
+	}
+	if s.m != nil && s.m.vault != nil {
+		s.m.vault.invalidateExtractCache()
 	}
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
@@ -5129,7 +5514,7 @@ func cors(next http.Handler) http.Handler {
 		}
 		if allowed {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
-			w.Header().Set("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS")
+			w.Header().Set("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS")
 			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, Last-Event-ID, Idempotency-Key, If-Match")
 			if r.Method == http.MethodOptions {
 				w.WriteHeader(204)

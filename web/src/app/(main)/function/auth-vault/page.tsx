@@ -24,6 +24,10 @@ function degradedReasonLabel(reason: string): string {
       return t("Startup failed");
     case "background_stopped":
       return t("Background worker stopped");
+    case "recorder_unavailable":
+      return t("Recorder unavailable");
+    case "listener_unavailable":
+      return t("Listener unavailable");
     case "cleanup_failed":
       return t("Cleanup failed");
     default:
@@ -108,6 +112,9 @@ export default function SessionVaultPage() {
   if (!layoutData) return <Skeleton className="h-24 w-full" />;
   if (!layoutData.enabled) return <p className="text-muted-foreground text-sm">{t("Session vault is disabled.")}</p>;
 
+  const live = layoutData.live === true;
+  const strict = layoutData.strict === true;
+  const canManageOrigins = live && layoutData.can_manage_origins !== false;
   const reasons = currentData?.degraded_reasons ?? [];
   const starting = currentData !== null && (currentData.starting === true || currentData.state === "starting");
   const degraded =
@@ -120,10 +127,13 @@ export default function SessionVaultPage() {
       <header className="grid gap-1">
         <h1 className="flex flex-wrap items-center gap-2 font-semibold text-xl">
           {t("Session vault")}
-          <Badge variant="outline">{t("Simulation")}</Badge>
+          <Badge variant="outline">{live ? t("Live") : t("Simulation")}</Badge>
+          {strict && <Badge variant="secondary">{t("Strict")}</Badge>}
         </h1>
         <p className="text-muted-foreground text-sm">
-          {t("Only simulated identities are available. No real credentials or external requests are used.")}
+          {live
+            ? t("Real credentials extracted from authorized proxy traffic. Secret values are never displayed.")
+            : t("Only simulated identities are available. No real credentials or external requests are used.")}
         </p>
       </header>
       {activeError !== null && (
@@ -169,6 +179,17 @@ export default function SessionVaultPage() {
                 {t("Background worker")}: {currentData.background === "running" ? t("Running") : t("Stopped")}
               </div>
             )}
+            {currentData.listening !== undefined && (
+              <div>
+                {t("Listener")}: {currentData.listening ? t("Listening") : t("Stopped")}
+                {currentData.listener_state ? ` (${currentData.listener_state})` : ""}
+              </div>
+            )}
+            {currentData.recorder !== undefined && (
+              <div>
+                {t("Recorder")}: {currentData.recorder === "available" ? t("Ready") : t("Unavailable")}
+              </div>
+            )}
             {currentData.cleanup_ready !== undefined && (
               <div>
                 {t("Cleanup")}: {cleanupStatusLabel(currentData, reasons)}
@@ -187,8 +208,8 @@ export default function SessionVaultPage() {
             {metrics !== undefined && (
               <div>
                 {t("Dropped events")}: {metrics.dropped ?? 0} · {t("Queue full")}: {metrics.queue_full ?? 0} ·{" "}
-                {t("Write errors")}: {metrics.write_errors ?? 0} · {t("Cleanup failures")}:{" "}
-                {metrics.cleanup_failures ?? 0}
+                {t("Permission unknown")}: {metrics.permission_unknown ?? 0} · {t("Write errors")}:{" "}
+                {metrics.write_errors ?? 0} · {t("Cleanup failures")}: {metrics.cleanup_failures ?? 0}
               </div>
             )}
           </CardContent>
@@ -200,10 +221,23 @@ export default function SessionVaultPage() {
           <TabsTrigger value="ended">{t("Ended")}</TabsTrigger>
         </TabsList>
         <TabsContent value="current">
-          <OwnerVaultPanel ended={false} onRefresh={refreshAll} refreshLabel={t("Refresh status and sessions")} />
+          <OwnerVaultPanel
+            ended={false}
+            live={live}
+            canManageOrigins={canManageOrigins}
+            proxyAddr={layoutData.proxy_addr}
+            onRefresh={refreshAll}
+            refreshLabel={t("Refresh status and sessions")}
+          />
         </TabsContent>
         <TabsContent value="ended">
-          <OwnerVaultPanel ended onRefresh={refreshAll} refreshLabel={t("Refresh status and sessions")} />
+          <OwnerVaultPanel
+            ended
+            live={live}
+            canManageOrigins={false}
+            onRefresh={refreshAll}
+            refreshLabel={t("Refresh status and sessions")}
+          />
         </TabsContent>
       </Tabs>
     </div>

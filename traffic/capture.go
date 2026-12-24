@@ -175,7 +175,7 @@ func validCaptureTaskID(id string) bool {
 // that does not authenticate is refused (407) instead of being served
 // unchained. Later requests of the connection keep the route.
 func (t *Traffic) admit(_ http.ResponseWriter, req *http.Request) (bool, error) {
-	if t.protected && hasProtectedControlHeader(req.Header) {
+	if t.suppressRaw() && hasProtectedControlHeader(req.Header) {
 		return false, ErrProtectedMode
 	}
 	key := connKey(req.RemoteAddr)
@@ -480,7 +480,7 @@ func (t *Traffic) openUpstream(ctx context.Context, network, addr string) (net.C
 	defer context.AfterFunc(ctx, func() { _ = conn.Close() })()
 	if u.Scheme == "https" {
 		// Keep this hop consistent with the proxy's SslInsecure setting.
-		tc := tls.Client(conn, &tls.Config{ServerName: u.Hostname(), InsecureSkipVerify: !t.protected})
+		tc := tls.Client(conn, &tls.Config{ServerName: u.Hostname(), InsecureSkipVerify: !t.suppressRaw()})
 		if err := tc.HandshakeContext(ctx); err != nil {
 			conn.Close()
 			return nil, errors.New("global egress proxy: TLS handshake failed")

@@ -1,11 +1,13 @@
 package db
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -217,27 +219,563 @@ type TaskCreateOptions struct {
 	// caller task itself holds operator-approved links to; with no task caller
 	// nothing is auto-approved (#841, review 6154399166).
 	CompanyScopeCallerID int64
+	// AutoBindVaultScope creates the initial task_auth_policies row in the same
+	// transaction as the task. VaultPolicyActor records the authenticated user
+	// who requested it; both must be set together.
+	AutoBindVaultScope *bool
+	VaultPolicyActor   int64
+	// CreateRequest attaches an idempotent task-creation record in the same
+	// transaction as the task and initial policy.
+	CreateRequest *TaskCreateRequest
+}
+
+// TaskCreateRequest is the durable unique scope for one creation intent. Only
+// a SHA-256 digest of the request is stored, never the request body.
+type TaskCreateRequest struct {
+	UserID          int64
+	Scope           string
+	RequestID       string
+	Digest          []byte
+	SeedFirstIntent bool
+}
+
+// RecoverableTaskCreateLaunch identifies a committed idempotent task creation
+// whose post-commit launcher has not yet been marked launched.
+type RecoverableTaskCreateLaunch struct {
+	Req             TaskCreateRequest
+	TaskID          int64
+	LaunchState     string
+	SeedFirstIntent bool
+}
+
+type TaskCreateResult struct {
+	Task          *Task
+	TaskID        int64
+	Replayed      bool
+	LaunchPending bool
+}
+
+var ErrTaskCreateConflict = errors.New("task create idempotency conflict")
+
+// ErrTaskLaunchUnconfirmed means the task exists, but there is no durable
+// evidence that the scheduler received it. It is not safe to submit it again.
+var ErrTaskLaunchUnconfirmed = errors.New("task launch unconfirmed")
+
+const TaskCreateRequestTTL = 24 * time.Hour
+
+// taskCreateHook is a package test seam for exercising failure after partial
+// writes. Production code leaves it nil.
+var taskCreateHook = func(string) error { return nil }
+
+func runTaskCreateHook(stage string) error {
+	if taskCreateHook == nil {
+		return nil
+	}
+	return taskCreateHook(stage)
 }
 
 // CreateTaskWithOptions creates an exploration, task, direct source relations,
 // and the ordered task LLM chain in one transaction.
 func (d *DB) CreateTaskWithOptions(description, goal string, opts TaskCreateOptions) (*Task, error) {
+	res, err := d.createTaskWithOptions(description, goal, opts)
+	if err != nil {
+		return nil, err
+	}
+	return res.Task, nil
+}
+
+// CreateTaskIdempotent creates the task, initial policy, and durable request
+// record atomically. Concurrent duplicates converge on the winning task.
+func (d *DB) CreateTaskIdempotent(description, goal string, opts TaskCreateOptions) (TaskCreateResult, error) {
+	req := opts.CreateRequest
+	if req == nil || req.UserID <= 0 || strings.TrimSpace(req.Scope) == "" || strings.TrimSpace(req.RequestID) == "" || len(req.Digest) == 0 {
+		return TaskCreateResult{}, errors.New("task create idempotency fields are required")
+	}
+	_, _ = d.Exec(`DELETE FROM task_create_requests WHERE created_at < now()-interval '24 hours'`)
+	res, err := d.createTaskWithOptions(description, goal, opts)
+	if err == nil {
+		return res, nil
+	}
+	if errors.Is(err, ErrTaskCreateConflict) {
+		return TaskCreateResult{}, err
+	}
+	if existing, lookupErr := d.lookupTaskCreateRequest(req); lookupErr != nil {
+		if errors.Is(lookupErr, ErrTaskCreateConflict) {
+			return TaskCreateResult{}, lookupErr
+		}
+	} else if existing != nil {
+		return *existing, nil
+	}
+	return TaskCreateResult{}, err
+}
+
+func (d *DB) lookupTaskCreateRequest(req *TaskCreateRequest) (*TaskCreateResult, error) {
+	var digest []byte
+	var taskID int64
+	var launchState string
+	var withinTTL bool
+	err := d.QueryRow(`SELECT digest,task_id,launch_state,
+ created_at >= clock_timestamp() - ($4 * interval '1 second')
+ FROM task_create_requests
+ WHERE user_id=$1 AND scope=$2 AND request_id=$3`,
+		req.UserID, req.Scope, req.RequestID, int64(TaskCreateRequestTTL/time.Second)).Scan(&digest, &taskID, &launchState, &withinTTL)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(digest, req.Digest) {
+		return nil, ErrTaskCreateConflict
+	}
+	if !withinTTL {
+		return nil, nil
+	}
+	task, err := d.GetTask(taskID)
+	if err != nil {
+		return nil, err
+	}
+	if task == nil {
+		return nil, sql.ErrNoRows
+	}
+	return &TaskCreateResult{Task: task, TaskID: taskID, Replayed: true, LaunchPending: launchState != "launched"}, nil
+}
+
+// TaskCreateLaunchState returns the durable launch state of an idempotent
+// creation record, along with whether any active lease has expired per DB time.
+func (d *DB) TaskCreateLaunchState(req *TaskCreateRequest) (int64, string, error) {
+	var taskID int64
+	var state string
+	err := d.QueryRow(`SELECT task_id,launch_state FROM task_create_requests
+ WHERE user_id=$1 AND scope=$2 AND request_id=$3`, req.UserID, req.Scope, req.RequestID).Scan(&taskID, &state)
+	return taskID, state, err
+}
+
+// TaskCreateLaunchStatus reports the durable launch state and whether an active
+// launching lease has expired according to PostgreSQL clock_timestamp().
+func (d *DB) TaskCreateLaunchStatus(req *TaskCreateRequest) (taskID int64, state string, leaseExpired bool, err error) {
+	err = d.QueryRow(`SELECT task_id,launch_state,
+ (launch_lease_until IS NULL OR launch_lease_until <= clock_timestamp())
+ FROM task_create_requests
+ WHERE user_id=$1 AND scope=$2 AND request_id=$3`, req.UserID, req.Scope, req.RequestID).Scan(&taskID, &state, &leaseExpired)
+	return
+}
+
+// TaskLaunchAcceptResult describes the outcome of a fenced pre-dispatch or
+// dispatch-acceptance check for one task creation intent.
+type TaskLaunchAcceptResult struct {
+	Accepted          bool
+	AlreadyDispatched bool
+	StaleClaim        bool
+	AlreadyLaunched   bool
+}
+
+// ClaimTaskCreateLaunch atomically claims a pending or DB-lease-expired
+// launching idempotency record for the caller's server instance and returns a
+// monotonic fencing attempt number. A different launch_owner NEVER preempts an
+// active unexpired lease.
+func (d *DB) ClaimTaskCreateLaunch(req *TaskCreateRequest, taskID int64, owner string, lease time.Duration) (claimed bool, state string, attempt int64, err error) {
+	if lease <= 0 {
+		lease = 2 * time.Minute
+	}
+	leaseMs := lease.Milliseconds()
+	if leaseMs <= 0 {
+		leaseMs = 1
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return false, "", 0, err
+	}
+	defer tx.Rollback()
+	var rowTaskID int64
+	var curState string
+	var leaseExpired bool
+	var curAttempt int64
+	err = tx.QueryRow(`SELECT task_id,launch_state,
+ (launch_lease_until IS NULL OR launch_lease_until <= clock_timestamp()),
+ launch_attempt
+ FROM task_create_requests
+ WHERE user_id=$1 AND scope=$2 AND request_id=$3 FOR UPDATE`,
+		req.UserID, req.Scope, req.RequestID).Scan(&rowTaskID, &curState, &leaseExpired, &curAttempt)
+	if err != nil {
+		return false, "", 0, err
+	}
+	if rowTaskID != taskID {
+		return false, curState, curAttempt, fmt.Errorf("idempotency record task mismatch: %d != %d", rowTaskID, taskID)
+	}
+	if curState == "launched" {
+		return false, "launched", curAttempt, nil
+	}
+	if curState == "unconfirmed" {
+		// A later admission may have supplied the missing evidence. Only
+		// reconcile the receipt here, never acquire a new execution claim.
+		res, err := tx.Exec(`UPDATE task_create_requests r
+ SET launch_state='launched', launched_at=clock_timestamp()
+ FROM tasks t WHERE r.task_id=t.id AND t.id=$1 AND r.user_id=$2
+ AND r.scope=$3 AND r.request_id=$4 AND r.launch_state='unconfirmed'
+ AND `+taskLaunchConfirmedSQL, taskID, req.UserID, req.Scope, req.RequestID)
+		if err != nil {
+			return false, curState, curAttempt, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return false, curState, curAttempt, err
+		}
+		if n == 0 {
+			return false, curState, curAttempt, ErrTaskLaunchUnconfirmed
+		}
+		return false, "launched", curAttempt, tx.Commit()
+	}
+	canClaim := curState == "pending" || (curState == "launching" && leaseExpired)
+	if !canClaim {
+		return false, curState, curAttempt, nil
+	}
+	var newAttempt int64
+	if err := tx.QueryRow(`UPDATE task_create_requests
+ SET launch_state='launching',
+     launch_claimed_at=clock_timestamp(),
+     launch_lease_until=clock_timestamp() + ($6 * interval '1 millisecond'),
+     launch_owner=$5,
+     launch_attempt=launch_attempt+1
+ WHERE user_id=$1 AND scope=$2 AND request_id=$3 AND task_id=$4
+ RETURNING launch_attempt`,
+		req.UserID, req.Scope, req.RequestID, taskID, owner, leaseMs).Scan(&newAttempt); err != nil {
+		return false, curState, curAttempt, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, curState, curAttempt, err
+	}
+	return true, "launching", newAttempt, nil
+}
+
+// RenewTaskCreateLaunchClaim extends an active claim's DB-clock lease only when
+// the caller still holds the current owner+attempt and the lease has not expired.
+func (d *DB) RenewTaskCreateLaunchClaim(req *TaskCreateRequest, taskID int64, owner string, attempt int64, lease time.Duration) (bool, error) {
+	if lease <= 0 {
+		lease = 2 * time.Minute
+	}
+	leaseMs := lease.Milliseconds()
+	if leaseMs <= 0 {
+		leaseMs = 1
+	}
+	res, err := d.Exec(`UPDATE task_create_requests
+ SET launch_lease_until=clock_timestamp() + ($7 * interval '1 millisecond')
+ WHERE user_id=$1 AND scope=$2 AND request_id=$3 AND task_id=$4
+   AND launch_state='launching' AND launch_owner=$5 AND launch_attempt=$6
+   AND launch_lease_until > clock_timestamp()`,
+		req.UserID, req.Scope, req.RequestID, taskID, owner, attempt, leaseMs)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// ReleaseTaskCreateLaunchClaim returns a claimed record to pending only when
+// the caller still owns the matching (owner, attempt) claim.
+func (d *DB) ReleaseTaskCreateLaunchClaim(req *TaskCreateRequest, taskID int64, owner string, attempt int64) (bool, error) {
+	res, err := d.Exec(`UPDATE task_create_requests
+ SET launch_state='pending',launch_claimed_at=NULL,launch_lease_until=NULL,launch_owner=NULL
+ WHERE user_id=$1 AND scope=$2 AND request_id=$3 AND task_id=$4
+   AND launch_state='launching' AND launch_owner=$5 AND launch_attempt=$6`,
+		req.UserID, req.Scope, req.RequestID, taskID, owner, attempt)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// Queuing or starting the task proves admission even if the process failed
+// before saving its receipt. A dispatch row alone only reserves an intent.
+const taskLaunchConfirmedSQL = `(t.queued OR t.first_run_at IS NOT NULL OR t.status='running'
+ OR EXISTS (SELECT 1 FROM task_launch_dispatches d
+            WHERE d.task_id=t.id AND d.confirmed_at IS NOT NULL))`
+
+// ConfirmTaskDispatch records a successful return from the consumer. Only the
+// owner of this exact reservation and current attempt may acknowledge it.
+func (d *DB) ConfirmTaskDispatch(req *TaskCreateRequest, taskID int64, owner string, attempt int64) (bool, error) {
+	res, err := d.Exec(`UPDATE task_launch_dispatches d
+ SET confirmed_at=COALESCE(d.confirmed_at,clock_timestamp())
+ WHERE d.user_id=$1 AND d.scope=$2 AND d.request_id=$3 AND d.task_id=$4
+   AND d.launch_owner=$5 AND d.launch_attempt=$6
+   AND EXISTS (SELECT 1 FROM task_create_requests r
+      WHERE r.user_id=d.user_id AND r.scope=d.scope AND r.request_id=d.request_id
+        AND r.task_id=d.task_id AND r.launch_state='launching'
+        AND r.launch_owner=$5 AND r.launch_attempt=$6 FOR SHARE)`,
+		req.UserID, req.Scope, req.RequestID, taskID, owner, attempt)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// MarkTaskCreateLaunched checks the evidence and finalizes the matching
+// claim in a single statement. Missing evidence cannot release a reservation.
+func (d *DB) MarkTaskCreateLaunched(req *TaskCreateRequest, taskID int64, owner string, attempt int64) (bool, error) {
+	var state string
+	err := d.QueryRow(`UPDATE task_create_requests r
+ SET launch_state=CASE WHEN proof.confirmed THEN 'launched' ELSE 'unconfirmed' END,
+     launched_at=CASE WHEN proof.confirmed THEN clock_timestamp() END,
+     launch_lease_until=NULL
+ FROM (SELECT t.id, `+taskLaunchConfirmedSQL+` AS confirmed FROM tasks t WHERE t.id=$4) proof
+ WHERE r.user_id=$1 AND r.scope=$2 AND r.request_id=$3 AND r.task_id=proof.id
+   AND r.launch_state='launching' AND r.launch_owner=$5 AND r.launch_attempt=$6
+ RETURNING r.launch_state`,
+		req.UserID, req.Scope, req.RequestID, taskID, owner, attempt).Scan(&state)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if state == "unconfirmed" {
+		return false, ErrTaskLaunchUnconfirmed
+	}
+	return true, nil
+}
+
+// An existing reservation blocks another dispatch, even while its outcome
+// is unknown. This is deliberately broader than taskLaunchConfirmedSQL.
+func taskLaunchBlockedTx(tx *sql.Tx, taskID int64) (bool, error) {
+	var bootstrapped bool
+	err := tx.QueryRow(`SELECT
+  t.status <> 'created'
+  OR t.queued
+  OR t.deleted_at IS NOT NULL
+  OR t.archived_at IS NOT NULL
+  OR EXISTS(SELECT 1 FROM exploration_nodes n WHERE n.exploration_id=t.exploration_id AND NOT (n.kind='fact' AND n.state='origin'))
+  OR EXISTS(SELECT 1 FROM activity a WHERE a.exploration_id=t.exploration_id AND a.worker IN ('planner','worker'))
+  OR EXISTS(SELECT 1 FROM task_launch_dispatches d WHERE d.task_id=t.id)
+ FROM tasks t WHERE t.id=$1`, taskID).Scan(&bootstrapped)
+	if errors.Is(err, sql.ErrNoRows) {
+		return true, nil
+	}
+	return bootstrapped, err
+}
+
+// VerifyTaskCreateLaunchClaim checks in PostgreSQL whether (owner, attempt) is
+// still the active unexpired claim and whether the task was already durably
+// dispatched or bootstrapped.
+func (d *DB) VerifyTaskCreateLaunchClaim(req *TaskCreateRequest, taskID int64, owner string, attempt int64) (TaskLaunchAcceptResult, error) {
+	tx, err := d.Begin()
+	if err != nil {
+		return TaskLaunchAcceptResult{}, err
+	}
+	defer tx.Rollback()
+	var rowTaskID int64
+	var curState string
+	var curOwner sql.NullString
+	var curAttempt int64
+	var leaseValid bool
+	err = tx.QueryRow(`SELECT task_id,launch_state,launch_owner,launch_attempt,
+ (launch_lease_until IS NOT NULL AND launch_lease_until > clock_timestamp())
+ FROM task_create_requests
+ WHERE user_id=$1 AND scope=$2 AND request_id=$3 FOR SHARE`,
+		req.UserID, req.Scope, req.RequestID).Scan(&rowTaskID, &curState, &curOwner, &curAttempt, &leaseValid)
+	if err != nil {
+		return TaskLaunchAcceptResult{}, err
+	}
+	if rowTaskID != taskID {
+		return TaskLaunchAcceptResult{}, fmt.Errorf("idempotency record task mismatch: %d != %d", rowTaskID, taskID)
+	}
+	if curState == "launched" {
+		return TaskLaunchAcceptResult{AlreadyLaunched: true}, nil
+	}
+	if curState != "launching" || !curOwner.Valid || curOwner.String != owner || curAttempt != attempt || !leaseValid {
+		return TaskLaunchAcceptResult{StaleClaim: true}, nil
+	}
+	already, err := taskLaunchBlockedTx(tx, taskID)
+	if err != nil {
+		return TaskLaunchAcceptResult{}, err
+	}
+	if already {
+		return TaskLaunchAcceptResult{AlreadyDispatched: true}, nil
+	}
+	return TaskLaunchAcceptResult{}, nil
+}
+
+// AcceptTaskCreateLaunch reserves the unique dispatch slot under the current
+// claim. It does not acknowledge receipt on behalf of the scheduler.
+func (d *DB) AcceptTaskCreateLaunch(req *TaskCreateRequest, taskID int64, owner string, attempt int64) (TaskLaunchAcceptResult, error) {
+	tx, err := d.Begin()
+	if err != nil {
+		return TaskLaunchAcceptResult{}, err
+	}
+	defer tx.Rollback()
+	var rowTaskID int64
+	var curState string
+	var curOwner sql.NullString
+	var curAttempt int64
+	var leaseValid bool
+	err = tx.QueryRow(`SELECT task_id,launch_state,launch_owner,launch_attempt,
+ (launch_lease_until IS NOT NULL AND launch_lease_until > clock_timestamp())
+ FROM task_create_requests
+ WHERE user_id=$1 AND scope=$2 AND request_id=$3 FOR UPDATE`,
+		req.UserID, req.Scope, req.RequestID).Scan(&rowTaskID, &curState, &curOwner, &curAttempt, &leaseValid)
+	if err != nil {
+		return TaskLaunchAcceptResult{}, err
+	}
+	if rowTaskID != taskID {
+		return TaskLaunchAcceptResult{}, fmt.Errorf("idempotency record task mismatch: %d != %d", rowTaskID, taskID)
+	}
+	if curState == "launched" {
+		return TaskLaunchAcceptResult{AlreadyLaunched: true}, nil
+	}
+	if curState != "launching" || !curOwner.Valid || curOwner.String != owner || curAttempt != attempt || !leaseValid {
+		return TaskLaunchAcceptResult{StaleClaim: true}, nil
+	}
+	already, err := taskLaunchBlockedTx(tx, taskID)
+	if err != nil {
+		return TaskLaunchAcceptResult{}, err
+	}
+	if already {
+		return TaskLaunchAcceptResult{AlreadyDispatched: true}, nil
+	}
+	var acceptedID int64
+	err = tx.QueryRow(`INSERT INTO task_launch_dispatches(task_id,user_id,scope,request_id,launch_owner,launch_attempt)
+ VALUES($1,$2,$3,$4,$5,$6)
+ ON CONFLICT DO NOTHING
+ RETURNING task_id`,
+		taskID, req.UserID, req.Scope, req.RequestID, owner, attempt).Scan(&acceptedID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return TaskLaunchAcceptResult{AlreadyDispatched: true}, nil
+	}
+	if err != nil {
+		return TaskLaunchAcceptResult{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return TaskLaunchAcceptResult{}, err
+	}
+	return TaskLaunchAcceptResult{Accepted: true}, nil
+}
+
+// TaskAlreadyBootstrapped reports confirmation, not merely a reservation.
+func (d *DB) TaskAlreadyBootstrapped(taskID int64) (bool, error) {
+	var bootstrapped bool
+	err := d.QueryRow(`SELECT `+taskLaunchConfirmedSQL+` FROM tasks t WHERE t.id=$1`, taskID).Scan(&bootstrapped)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return bootstrapped, err
+}
+
+// ListRecoverableTaskCreateLaunches returns unexpired task creation records
+// that are pending or whose launching DB-clock lease has expired. Uses the
+// exact same claimability rule as ClaimTaskCreateLaunch (never preempting an
+// active unexpired lease owned by another instance).
+func (d *DB) ListRecoverableTaskCreateLaunches() ([]RecoverableTaskCreateLaunch, error) {
+	rows, err := d.Query(`SELECT r.user_id,r.scope,r.request_id::text,r.digest,r.task_id,r.launch_state,r.seed_first_intent
+ FROM task_create_requests r
+ JOIN tasks t ON t.id=r.task_id
+ WHERE r.created_at > clock_timestamp()-interval '24 hours'
+   AND t.deleted_at IS NULL AND t.archived_at IS NULL
+   AND (
+     r.launch_state = 'pending'
+     OR (r.launch_state = 'launching' AND (r.launch_lease_until IS NULL OR r.launch_lease_until <= clock_timestamp()))
+   )
+ ORDER BY r.created_at ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []RecoverableTaskCreateLaunch
+	for rows.Next() {
+		var item RecoverableTaskCreateLaunch
+		if err := rows.Scan(&item.Req.UserID, &item.Req.Scope, &item.Req.RequestID, &item.Req.Digest,
+			&item.TaskID, &item.LaunchState, &item.SeedFirstIntent); err != nil {
+			return nil, err
+		}
+		item.Req.SeedFirstIntent = item.SeedFirstIntent
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+// NextRecoverableTaskCreateWait reports whether any task creation launch is
+// immediately recoverable or when the earliest active launching lease expires
+// according to PostgreSQL clock_timestamp().
+func (d *DB) NextRecoverableTaskCreateWait() (wait time.Duration, hasImmediate bool, err error) {
+	var minSecs sql.NullFloat64
+	err = d.QueryRow(`SELECT
+ EXISTS(
+   SELECT 1 FROM task_create_requests r
+   JOIN tasks t ON t.id=r.task_id
+   WHERE r.created_at > clock_timestamp()-interval '24 hours'
+     AND t.deleted_at IS NULL AND t.archived_at IS NULL
+     AND (r.launch_state='pending' OR (r.launch_state='launching' AND (r.launch_lease_until IS NULL OR r.launch_lease_until<=clock_timestamp())))
+ ),
+ (
+   SELECT EXTRACT(EPOCH FROM MIN(r.launch_lease_until - clock_timestamp()))
+   FROM task_create_requests r
+   JOIN tasks t ON t.id=r.task_id
+   WHERE r.launch_state='launching'
+     AND r.created_at > clock_timestamp()-interval '24 hours'
+     AND t.deleted_at IS NULL AND t.archived_at IS NULL
+     AND r.launch_lease_until > clock_timestamp()
+ )`).Scan(&hasImmediate, &minSecs)
+	if err != nil || hasImmediate || !minSecs.Valid {
+		return 0, hasImmediate, err
+	}
+	if minSecs.Float64 <= 0 {
+		return 0, true, nil
+	}
+	return time.Duration(minSecs.Float64 * float64(time.Second)), false, nil
+}
+
+func (d *DB) createTaskWithOptions(description, goal string, opts TaskCreateOptions) (TaskCreateResult, error) {
 	if len(opts.SourceTaskIDs) > MaxTaskSourceCount {
-		return nil, fmt.Errorf("too many source tasks: got %d, maximum is %d", len(opts.SourceTaskIDs), MaxTaskSourceCount)
+		return TaskCreateResult{}, fmt.Errorf("too many source tasks: got %d, maximum is %d", len(opts.SourceTaskIDs), MaxTaskSourceCount)
 	}
 	companyIDs, err := NormalizeTaskCompanyIDs(opts.CompanyIDs)
 	if err != nil {
-		return nil, err
+		return TaskCreateResult{}, err
 	}
 	opts.CompanyIDs = companyIDs
+	if err := runTaskCreateHook("begin"); err != nil {
+		return TaskCreateResult{}, err
+	}
 	tx, err := d.Begin()
 	if err != nil {
-		return nil, err
+		return TaskCreateResult{}, err
 	}
 	defer tx.Rollback()
+	if opts.CreateRequest != nil {
+		var digest []byte
+		var existingTaskID int64
+		var existingLaunch string
+		var withinTTL bool
+		err := tx.QueryRow(`SELECT digest,task_id,launch_state,
+ created_at >= clock_timestamp() - ($4 * interval '1 second')
+ FROM task_create_requests
+ WHERE user_id=$1 AND scope=$2 AND request_id=$3 FOR UPDATE`,
+			opts.CreateRequest.UserID, opts.CreateRequest.Scope, opts.CreateRequest.RequestID, int64(TaskCreateRequestTTL/time.Second)).Scan(&digest, &existingTaskID, &existingLaunch, &withinTTL)
+		if err == nil {
+			if !bytes.Equal(digest, opts.CreateRequest.Digest) {
+				return TaskCreateResult{}, ErrTaskCreateConflict
+			}
+			if withinTTL {
+				task, terr := d.GetTask(existingTaskID)
+				if terr != nil {
+					return TaskCreateResult{}, terr
+				}
+				if task == nil {
+					return TaskCreateResult{}, sql.ErrNoRows
+				}
+				return TaskCreateResult{Task: task, TaskID: existingTaskID, Replayed: true, LaunchPending: existingLaunch != "launched"}, nil
+			}
+			if _, err := tx.Exec(`DELETE FROM task_create_requests WHERE user_id=$1 AND scope=$2 AND request_id=$3`,
+				opts.CreateRequest.UserID, opts.CreateRequest.Scope, opts.CreateRequest.RequestID); err != nil {
+				return TaskCreateResult{}, err
+			}
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return TaskCreateResult{}, err
+		}
+	}
 	var expID int64
 	if err := tx.QueryRow(`INSERT INTO explorations(description, goal) VALUES ($1,$2) RETURNING id`, description, goal).Scan(&expID); err != nil {
-		return nil, err
+		return TaskCreateResult{}, err
 	}
 	// origin fact: the exploration graph's root, a KindFact node (state='origin')
 	// holding the original task description. Goals/intents/findings descend from
@@ -252,7 +790,7 @@ func (d *DB) CreateTaskWithOptions(description, goal string, opts TaskCreateOpti
 	if _, err := tx.Exec(`
 INSERT INTO exploration_nodes(exploration_id, kind, payload, priority, state, origin)
 VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); err != nil {
-		return nil, err
+		return TaskCreateResult{}, err
 	}
 	if opts.TimeoutSeconds < 0 {
 		opts.TimeoutSeconds = 0
@@ -260,7 +798,7 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 	opts.PlanHeartbeatSeconds = normalizeHeartbeat(opts.PlanHeartbeatSeconds)
 	taskMode, coverageProfile, coverageRiskClasses, err := NormalizeTaskModeAndCoverage(opts.TaskMode, opts.CoverageProfile, opts.CoverageRiskClasses)
 	if err != nil {
-		return nil, err
+		return TaskCreateResult{}, err
 	}
 	coverageEnabled := opts.CoverageEnabled == nil || *opts.CoverageEnabled
 	if taskMode == TaskModeCoverage {
@@ -273,13 +811,13 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 	var categoryName string
 	if opts.CategoryID != nil {
 		if *opts.CategoryID <= 0 {
-			return nil, fmt.Errorf("%w: category id must be positive", ErrTaskCategoryInvalid)
+			return TaskCreateResult{}, fmt.Errorf("%w: category id must be positive", ErrTaskCategoryInvalid)
 		}
 		if err := tx.QueryRow(`SELECT name FROM task_categories WHERE id=$1`, *opts.CategoryID).Scan(&categoryName); err != nil {
 			if err == sql.ErrNoRows {
-				return nil, ErrTaskCategoryNotFound
+				return TaskCreateResult{}, ErrTaskCategoryNotFound
 			}
-			return nil, err
+			return TaskCreateResult{}, err
 		}
 	}
 	var active *int64
@@ -322,34 +860,62 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 INSERT INTO tasks(name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, plan_heartbeat_seconds, plan_quiet_mode, coverage_enabled, llm_rotate, target_gate, target_gate_opt_out, task_mode, coverage_profile, coverage_risk_classes, turbo)
 VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
 RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, description, goal, expID, active, opts.TimeoutSeconds, opts.PlanHeartbeatSeconds, quietMode, coverageEnabled, rotate, t.TargetGate, targetGateOptOut, taskMode, coverageProfile, string(riskClassesJSON), opts.Turbo).Scan(&t.ID, &t.Status, &t.Paused, &t.CreatedAt); err != nil {
-		return nil, err
+		return TaskCreateResult{}, err
 	}
 	t.Turbo = opts.Turbo
 	if t.Turbo {
 		// A task created in Turbo mode records who asked for it, like a switch
 		// made later through the API.
 		if err := recordTurboChange(d, tx, expID, t.ID, false, true, opts.TurboChangedBy, opts.TurboClientIP); err != nil {
-			return nil, err
+			return TaskCreateResult{}, err
 		}
 	}
 	if err := insertTaskRelations(tx, t.ID, opts.SourceTaskIDs); err != nil {
-		return nil, err
+		return TaskCreateResult{}, err
 	}
 	if err := insertTaskCompanies(tx, t.ID, opts.CompanyIDs, !opts.CompanyScopeByAgent, opts.CompanyScopeCallerID); err != nil {
-		return nil, err
+		return TaskCreateResult{}, err
 	}
 	if err := insertTaskLLMProfiles(tx, t.ID, opts.LLMProfileIDs); err != nil {
-		return nil, err
+		return TaskCreateResult{}, err
 	}
 	if err := insertTaskInterceptRules(tx, t.ID, opts.InterceptRules); err != nil {
-		return nil, err
+		return TaskCreateResult{}, err
+	}
+	if opts.AutoBindVaultScope != nil {
+		if opts.VaultPolicyActor <= 0 {
+			return TaskCreateResult{}, fmt.Errorf("vault policy actor is required")
+		}
+		if err := runTaskCreateHook("policy"); err != nil {
+			return TaskCreateResult{}, err
+		}
+		if _, err := tx.Exec(`INSERT INTO task_auth_policies(task_id,auto_bind_vault_scope,updated_by,updated_at,revision)
+ VALUES($1,$2,$3,now(),1)`, t.ID, *opts.AutoBindVaultScope, opts.VaultPolicyActor); err != nil {
+			return TaskCreateResult{}, err
+		}
+	}
+	if opts.CreateRequest != nil {
+		if err := runTaskCreateHook("idempotency"); err != nil {
+			return TaskCreateResult{}, err
+		}
+		if _, err := tx.Exec(`INSERT INTO task_create_requests(user_id,scope,request_id,digest,task_id,launch_state,seed_first_intent)
+ VALUES($1,$2,$3,$4,$5,'pending',$6)`,
+			opts.CreateRequest.UserID, opts.CreateRequest.Scope, opts.CreateRequest.RequestID, opts.CreateRequest.Digest, t.ID, opts.CreateRequest.SeedFirstIntent); err != nil {
+			return TaskCreateResult{}, err
+		}
 	}
 	if len(opts.LLMProfileIDs) == 0 {
 		t.LLMFailoverState = "default"
 	} else {
 		t.LLMFailoverState = "ready"
 	}
-	return t, tx.Commit()
+	if err := runTaskCreateHook("commit"); err != nil {
+		return TaskCreateResult{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return TaskCreateResult{}, err
+	}
+	return TaskCreateResult{Task: t, TaskID: t.ID, LaunchPending: opts.CreateRequest != nil}, nil
 }
 
 func insertTaskCompanies(tx *sql.Tx, taskID int64, companyIDs []int64, approvedByOperator bool, callerTaskID int64) error {

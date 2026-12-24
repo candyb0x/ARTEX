@@ -138,7 +138,7 @@ func (s *sink) stream(f *mproxy.Flow) *streamState {
 // startStream registers the flow before recording its exchange, so a message
 // hook racing the start waits on st.mu instead of being dropped.
 func (s *sink) startStream(f *mproxy.Flow, kind string) {
-	if s.t.ProtectedMode() {
+	if s.t.suppressRaw() {
 		s.t.forgetFlowTask(f)
 		return
 	}
@@ -305,6 +305,9 @@ func streamDisplayURL(reqMethod string, reqURL *url.URL, kind string) (method, d
 // is the request the client sent and rs (SSE only) the status and headers the
 // target sent, whatever the rules changed.
 func (t *Traffic) recordStreamStart(rq requestView, rs responseView, kind string, lines []rewrite.TraceLine, taskID string) (string, error) {
+	if t.suppressRaw() {
+		return "", ErrProtectedMode
+	}
 	now := time.Now()
 	id := t.newExchangeID(now)
 	method, display, tmpl, host, target := rq.method, "", "", "", ""
@@ -376,7 +379,7 @@ VALUES(?,?,?,?,?,NULL,NULL)`, id, reqHead, reqB.inline, nullIfEmpty(reqB.hash), 
 // 'meta' row instead; nothing is stored after it. Caller holds st.mu. Errors are
 // logged: a recording failure never interrupts the stream.
 func (t *Traffic) persistStream(st *streamState, rows []streamRow) {
-	if st.id == "" || len(rows) == 0 {
+	if t.suppressRaw() || st.id == "" || len(rows) == 0 {
 		return
 	}
 	keep := make([]streamRow, 0, len(rows))

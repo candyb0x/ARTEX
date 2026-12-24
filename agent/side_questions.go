@@ -10,7 +10,7 @@ import (
 )
 
 func attachSideCapture(ctx context.Context, opts *agentcore.Options) context.Context {
-	if authVaultFrom(ctx) != nil {
+	if authVaultIsolated(ctx) {
 		return ctx // snapshots copy conversation and raw tool results
 	}
 	ri := RunInfoFrom(ctx)

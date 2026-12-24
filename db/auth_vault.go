@@ -89,6 +89,10 @@ func EnrollSynthetic(ctx context.Context, tx *sql.Tx, owner, task int64, mode st
 const vaultProjection = `e.id::text,e.revision,e.current_version,e.custody_mode,e.owner_user_id,
  COALESCE(e.source_task_id,0),v.state,e.created_at,v.revoked_at,v.verified_at,v.verification_due_at,v.retain_until,
  v.credential_expires_at,v.epoch,COALESCE(v.login_ref::text,''),v.login_until,v.id::text,COALESCE(v.sealed_ref,''),
+ COALESCE(e.source_kind,'synthetic'),COALESCE(e.auth_kind,'cookie'),COALESCE(e.origin,''),COALESCE(e.host,''),
+ COALESCE(e.source_ref,''),COALESCE(e.identity_key,''),COALESCE(e.fingerprint,''),COALESCE(e.label,''),
+ e.extracted_at,e.last_seen_at,COALESCE(e.actor_ref,''),
+ e.source_kind<>'synthetic' AND e.custody_mode='reusable' AND e.reuse_approved_version IS DISTINCT FROM e.current_version,
  s.session_digest,COALESCE(s.authenticated,false),s.expires_at,s.revoked_at IS NOT NULL`
 const vaultSource = ` FROM auth_vault_entries e JOIN auth_vault_versions v ON v.entry_id=e.id AND v.version=e.current_version
  LEFT JOIN auth_synthetic_sessions s ON s.version_id=v.id `
@@ -99,7 +103,8 @@ func scanVault(row vaultScanner, now time.Time, e *authvault.Entry, more ...any)
 	var versionID, marker string
 	var session issuerSession
 	var expires *time.Time
-	args := []any{&e.ID, &e.Revision, &e.Version, &e.Mode, &e.Owner, &e.Source, &e.State, &e.CreatedAt, &e.EndedAt, &e.VerifiedAt, &e.Due, &e.RetainUntil, &e.Expires, &e.Epoch, &e.LoginRef, &e.LoginUntil, &versionID, &marker}
+	args := []any{&e.ID, &e.Revision, &e.Version, &e.Mode, &e.Owner, &e.Source, &e.State, &e.CreatedAt, &e.EndedAt, &e.VerifiedAt, &e.Due, &e.RetainUntil, &e.Expires, &e.Epoch, &e.LoginRef, &e.LoginUntil, &versionID, &marker,
+		&e.SourceKind, &e.AuthKind, &e.Origin, &e.Host, &e.SourceRef, &e.IdentityKey, &e.Fingerprint, &e.Label, &e.ExtractedAt, &e.LastSeenAt, &e.Actor, &e.ReuseReviewRequired}
 	args = append(args, &session.digest, &session.authenticated, &expires, &session.revoked)
 	if err := row.Scan(append(args, more...)...); err != nil {
 		return err
@@ -107,7 +112,11 @@ func scanVault(row vaultScanner, now time.Time, e *authvault.Entry, more ...any)
 	if expires != nil {
 		session.expires = *expires
 	}
-	inspectSynthetic(e, versionID, marker, session, now)
+	if e.Live() {
+		inspectLive(e, versionID, marker)
+	} else {
+		inspectSynthetic(e, versionID, marker, session, now)
+	}
 	return nil
 }
 func VaultEntry(ctx context.Context, tx *sql.Tx, id string, owner int64, lock bool, now time.Time) (e authvault.Entry, err error) {
@@ -120,23 +129,26 @@ func VaultEntry(ctx context.Context, tx *sql.Tx, id string, owner int64, lock bo
 }
 
 func VaultEntries(ctx context.Context, tx *sql.Tx, owner int64, now time.Time, after *string) ([]authvault.Entry, error) {
-	return VaultEntriesByState(ctx, tx, owner, now, after, false)
+	return VaultEntriesInMode(ctx, tx, owner, now, after, false, false)
 }
 
-// Apply the owner and lifetime filters before pagination.
-func VaultEntriesByState(ctx context.Context, tx *sql.Tx, owner int64, now time.Time, after *string, ended bool) ([]authvault.Entry, error) {
+// Apply the mode filter before pagination and opening any encrypted column.
+func VaultEntriesInMode(ctx context.Context, tx *sql.Tx, owner int64, now time.Time, after *string, live, ended bool) ([]authvault.Entry, error) {
 	if !ended {
 		return vaultPage(ctx, tx, now, `
  WHERE e.owner_user_id=$1 AND v.revoked_at IS NULL AND ($2::uuid IS NULL OR e.id>$2)
- ORDER BY e.id`, owner, after)
+ AND (e.source_kind<>'synthetic')=$3
+ ORDER BY e.id`, owner, after, live)
 	}
 	return vaultPage(ctx, tx, now, `
- WHERE e.owner_user_id=$1 AND v.revoked_at>$2::timestamptz-interval '30 days'
- AND ($3::uuid IS NULL OR (v.revoked_at,e.id)<(
+ WHERE e.owner_user_id=$1 AND v.revoked_at>$3::timestamptz-interval '30 days'
+ AND (e.source_kind<>'synthetic')=$4
+ AND ($2::uuid IS NULL OR (v.revoked_at,e.id)<(
    SELECT pv.revoked_at,pe.id FROM auth_vault_entries pe JOIN auth_vault_versions pv
-   ON pv.entry_id=pe.id AND pv.version=pe.current_version WHERE pe.id=$3 AND pe.owner_user_id=$1
+   ON pv.entry_id=pe.id AND pv.version=pe.current_version WHERE pe.id=$2 AND pe.owner_user_id=$1
+   AND (pe.source_kind<>'synthetic')=$4
  ))
- ORDER BY v.revoked_at DESC,e.id DESC`, owner, now, after)
+ ORDER BY v.revoked_at DESC,e.id DESC`, owner, after, now, live)
 }
 
 func vaultPage(ctx context.Context, tx *sql.Tx, now time.Time, filter string, args ...any) ([]authvault.Entry, error) {
@@ -165,7 +177,10 @@ func scanBinding(row vaultScanner, now time.Time) (b authvault.Binding, err erro
 	return
 }
 func VaultBindings(ctx context.Context, tx *sql.Tx, task int64, now time.Time) ([]authvault.Binding, error) {
-	rows, err := tx.QueryContext(ctx, bindingProjection+" ORDER BY b.session_key", task)
+	return VaultBindingsInMode(ctx, tx, task, now, false)
+}
+func VaultBindingsInMode(ctx context.Context, tx *sql.Tx, task int64, now time.Time, live bool) ([]authvault.Binding, error) {
+	rows, err := tx.QueryContext(ctx, bindingProjection+" AND (e.source_kind<>'synthetic')=$2 ORDER BY b.session_key", task, live)
 	if err != nil {
 		return nil, err
 	}
@@ -220,6 +235,7 @@ func (d *DB) SweepVault(ctx context.Context) error {
 ) INSERT INTO auth_session_events(entry_id,action,reason)
  SELECT entry_id,'sweep','EVIDENCE_STALE' FROM elapsed`,
 		`UPDATE task_auth_sessions SET revoked_at=now() WHERE revoked_at IS NULL AND binding_until<=now()`,
+		`UPDATE auth_vault_acquisitions SET status='expired',decided_at=now() WHERE status='pending' AND expires_at<=now()`,
 		`DELETE FROM auth_run_leases WHERE revoked_at IS NOT NULL OR lease_until<=now()`,
 		`DELETE FROM auth_request_log WHERE created_at<now()-interval '24 hours'`,
 		`DELETE FROM auth_session_events WHERE occurred_at<now()-interval '30 days'`,

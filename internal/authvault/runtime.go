@@ -57,6 +57,11 @@ func (e Entry) Reassess(now time.Time, o Outcome) Decision {
 }
 
 func (e Entry) fresh(now time.Time) bool {
-	return e.Due != nil && e.VerifiedAt != nil && !now.Before(*e.VerifiedAt) &&
-		now.Before(*e.Due) && now.Before(e.VerifiedAt.Add(Freshness))
+	if e.Due == nil || e.VerifiedAt == nil || now.Before(*e.VerifiedAt) || !now.Before(*e.Due) {
+		return false
+	}
+	if e.Live() {
+		return true
+	}
+	return now.Before(e.VerifiedAt.Add(Freshness))
 }

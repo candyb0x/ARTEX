@@ -200,7 +200,7 @@ type HARExportMeta struct {
 // traffic never passes through capture rewrite rules and never gains
 // exchange_rewrites rows.
 func (t *Traffic) ImportHAR(raw []byte, opts HARImportOptions) (HARImportResult, error) {
-	if t.ProtectedMode() {
+	if t.rawRestricted() {
 		return HARImportResult{}, ErrProtectedMode
 	}
 	if t == nil {
@@ -223,6 +223,10 @@ func (t *Traffic) ImportHAR(raw []byte, opts HARImportOptions) (HARImportResult,
 
 	var res HARImportResult
 	addErr := func(idx int, rawURL, reason string) {
+		if t.metadataOnly.Load() {
+			rawURL = ""
+			reason = "entry rejected"
+		}
 		if len(res.Errors) < maxHARImportErrors {
 			res.Errors = append(res.Errors, HARImportError{
 				Index:  idx,
@@ -613,6 +617,16 @@ func sanitizeHARProto(v string) string {
 // through the same spill/blob_refs/FTS path as the recorder and ImportArchive.
 // It never writes to exchange_rewrites.
 func (t *Traffic) insertHARExchange(ex parsedHARExchange) (bool, error) {
+	if t.metadataOnly.Load() {
+		u, err := url.Parse(ex.rawURL)
+		if err != nil || u.Host == "" {
+			return false, ErrInvalidHAR
+		}
+		method := metadataMethod(ex.method)
+		ex = parsedHARExchange{id: harExchangeID(ex.ts, method, ex.rawURL, ex.status, ex.reqBody, ex.respBody),
+			ts: ex.ts, host: u.Hostname(), method: method, urlTemplate: "/", rawURL: metadataURL(u).String(),
+			status: ex.status, reqHead: method + " / HTTP/1.1\n", respHead: fmt.Sprintf("HTTP %d\n", ex.status)}
+	}
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
 
@@ -677,7 +691,7 @@ VALUES(?,?,?,?,?,?,?)`,
 // JSON size). Truncation is reported in both HARExportMeta and the HAR 1.2
 // custom fields _truncated / _truncatedReason / _totalMatched.
 func (t *Traffic) ExportHAR(f PageQuery, opts HARExportOptions) (HAR, HARExportMeta, error) {
-	if t.ProtectedMode() {
+	if t.rawRestricted() {
 		return HAR{}, HARExportMeta{}, ErrProtectedMode
 	}
 	if t == nil {

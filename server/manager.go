@@ -542,6 +542,9 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		_ = pg.Close()
 		return nil, err
 	}
+	if m.vault != nil {
+		m.vault.setUpstreamProxy(m.globalProxy)
+	}
 	// Behind any proxy in the path (the recording proxy, the global egress proxy,
 	// or a custom tool's own proxy) the proxy chooses the address, so a target
 	// approval is name-only.
@@ -553,14 +556,11 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	// device endpoints), never for direct panel connections or task_scope.
 	m.interceptor.SetWorkerCommandExemptions(m.workerCommandGateEndpoints)
 	if proxyAddr != "" {
-		openTraffic, folder := traffic.Open, "traffic"
-		if m.vault.protectsInstance() {
-			openTraffic, folder = traffic.OpenProtected, "protected-traffic"
-		}
+		openTraffic, folder := selectTrafficStore(m.vault)
 		tr, err := openTraffic(filepath.Join(dir, folder), proxyAddr)
 		if err != nil {
 			log.Printf("[traffic] disabled: %v", err)
-		} else if !m.vault.protectsInstance() {
+		} else if !m.vault.restrictsRaw() {
 			err = tr.RecoverHostDeleteStages(func(_ int64, taskID int64) (bool, error) {
 				if taskID <= 0 {
 					return false, errors.New("archived traffic staging log is missing the task ID")
@@ -581,11 +581,21 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		}
 		if tr != nil {
 			m.traffic = tr
+			if m.vault != nil {
+				m.vault.traffic = tr
+			}
 			if m.vault.protectsInstance() {
 				tr.SetProtectedObserver(m.vault.observe)
 			} else {
 				m.reloadRewriteRules()
 				m.reloadTamperHooks()
+				if m.vault != nil && m.vault.live {
+					tr.SetAuthObserver(&traffic.AuthObserver{
+						Allow:         m.vault.allowTraffic,
+						Capture:       m.vault.captureTraffic,
+						RedactHeaders: m.vault.redactHeadersForURL,
+					})
+				}
 			}
 			if err := m.traffic.SetUpstreamProxy(m.globalProxy); err != nil {
 				// Neither the stored value nor err (which quotes it) is logged: both
@@ -698,7 +708,7 @@ func (m *Manager) SetTrafficEnabled(on bool) error {
 // (off by default; settings.llm_record). The recorder consults this per call, so the
 // toggle takes effect immediately without rebuilding agents.
 func (m *Manager) LLMRecordEnabled() bool {
-	if m.vault.protectsInstance() {
+	if m.vault.restrictsRaw() {
 		return false
 	}
 	m.mu.RLock()
@@ -709,7 +719,7 @@ func (m *Manager) LLMRecordEnabled() bool {
 // SetLLMRecordEnabled persists and applies the LLM-record toggle. Effective at
 // once — no applyLLM needed, since the recorder reads the flag on every call.
 func (m *Manager) SetLLMRecordEnabled(on bool) error {
-	if on && m.vault.protectsInstance() {
+	if on && m.vault.restrictsRaw() {
 		return errors.New("recording unavailable in protected mode")
 	}
 	if err := m.pg.SetBool(settingLLMRecord, on); err != nil {
@@ -989,7 +999,7 @@ func encodeJSON(v any) json.RawMessage {
 // traffic tools, gated by the global capture switch: empty when capture is off, so
 // no agent gets traffic_search/traffic_get regardless of binding.
 func (m *Manager) HostTools() []actool.CoreTool {
-	if m.vault.protectsInstance() {
+	if m.vault.restrictsRaw() {
 		return nil
 	}
 	if m.traffic == nil || !m.TrafficEnabled() {
@@ -1154,6 +1164,9 @@ func (m *Manager) applyGlobalProxy(raw string) globalProxyApply {
 	m.mu.Lock()
 	m.globalProxy = raw
 	m.mu.Unlock()
+	if m.vault != nil {
+		m.vault.setUpstreamProxy(raw)
+	}
 	if m.traffic != nil {
 		st.Recorder = applyOK
 		if err := m.traffic.SetUpstreamProxy(raw); err != nil {
@@ -1366,20 +1379,92 @@ func (m *Manager) CreateTask(description, goal string, llmProfileID *int64, time
 }
 
 func (m *Manager) CreateTaskWithOptions(description, goal string, opts pgdb.TaskCreateOptions) (*Task, error) {
+	t, _, err := m.CreateTaskIdempotent(description, goal, opts)
+	return t, err
+}
+
+// EnsureTaskLoaded returns a task from memory or hydrates it from PostgreSQL
+// so a peer instance recovering a committed task creation can schedule it.
+func (m *Manager) EnsureTaskLoaded(taskID int64) (*Task, error) {
+	id := strconv.FormatInt(taskID, 10)
+	if existing, ok := m.Task(id); ok && existing != nil {
+		return existing, nil
+	}
+	if m.pg == nil {
+		return nil, nil
+	}
+	pt, err := m.pg.GetTask(taskID)
+	if err != nil || pt == nil {
+		return nil, err
+	}
+	task := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor)
+	m.mu.Lock()
+	if existing := m.tasks[id]; existing != nil {
+		task = existing
+	} else {
+		if m.tasks == nil {
+			m.tasks = map[string]*Task{}
+		}
+		m.tasks[id] = task
+	}
+	m.mu.Unlock()
+	return task, nil
+}
+
+// CreateTaskIdempotent creates or replays one task creation intent. The second
+// return reports whether an existing committed task was returned.
+func (m *Manager) CreateTaskIdempotent(description, goal string, opts pgdb.TaskCreateOptions) (*Task, bool, error) {
 	if len(opts.CompanyIDs) > 0 {
 		m.companyMu.Lock()
 		defer m.companyMu.Unlock()
 	}
-	pt, err := m.pg.CreateTaskWithOptions(description, goal, opts)
-	if err != nil {
-		return nil, err
+	var task *Task
+	var replayed bool
+	if opts.CreateRequest != nil {
+		res, err := m.pg.CreateTaskIdempotent(description, goal, opts)
+		if err != nil {
+			return nil, false, err
+		}
+		replayed = res.Replayed
+		if res.Replayed {
+			id := strconv.FormatInt(res.TaskID, 10)
+			if existing, ok := m.Task(id); ok {
+				task = existing
+			} else {
+				pt := res.Task
+				if pt == nil {
+					var err error
+					pt, err = m.pg.GetTask(res.TaskID)
+					if err != nil || pt == nil {
+						return nil, false, err
+					}
+				}
+				task = taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor)
+				m.mu.Lock()
+				if existing := m.tasks[id]; existing != nil {
+					task = existing
+				} else {
+					m.tasks[id] = task
+				}
+				m.mu.Unlock()
+			}
+			m.vault.invalidateExtractCache()
+			return task, true, nil
+		}
+		task = taskFromPG(res.Task, m.pg.Exploration(res.Task.ExplorationID), m.interceptor)
+	} else {
+		pt, err := m.pg.CreateTaskWithOptions(description, goal, opts)
+		if err != nil {
+			return nil, false, err
+		}
+		task = taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor)
 	}
-	t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor)
 	m.mu.Lock()
-	m.tasks[t.ID] = t
-	m.active = t.ID
+	m.tasks[task.ID] = task
+	m.active = task.ID
 	m.mu.Unlock()
-	return t, nil
+	m.vault.invalidateExtractCache()
+	return task, replayed, nil
 }
 
 // RenameTaskCategory persists a category name and refreshes every live task DTO
@@ -1890,6 +1975,7 @@ func (m *Manager) SetTaskStatusGuarded(id, status, endReason string) (won bool, 
 		})
 	}
 	m.mu.Unlock()
+	m.vault.invalidateExtractCache()
 	m.extractLessons(n)
 	m.notifyTerminal(id)
 	return true, nil
@@ -1923,6 +2009,7 @@ func (m *Manager) SetTaskStatus(id, status string) error {
 		})
 	}
 	m.mu.Unlock()
+	m.vault.invalidateExtractCache()
 	if pgdb.IsTerminal(status) {
 		m.extractLessons(n)
 		m.notifyTerminal(id)
@@ -1971,7 +2058,7 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 
 	var trafficStage *traffic.HostDeleteStage
 	var prepare func(pgdb.TaskDeletePreparation) error
-	if opts.DeleteTraffic && m.traffic != nil && !m.vault.protectsInstance() {
+	if opts.DeleteTraffic && m.traffic != nil && !m.vault.restrictsRaw() {
 		prepare = func(p pgdb.TaskDeletePreparation) error {
 			if len(p.TrafficHosts) == 0 {
 				return nil
@@ -2012,6 +2099,7 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 		}
 	}
 	m.forgetTask(id, n)
+	m.vault.invalidateExtractCache()
 	if err := errors.Join(finalizeErrs...); err != nil {
 		return result, &taskDeleteCommittedError{err: err}
 	}

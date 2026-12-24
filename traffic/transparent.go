@@ -201,7 +201,7 @@ type transparentServer struct {
 // inbound listener on t. Returns the bound listener address. On non-Linux OSes
 // it returns ErrTransparentTCPNotLinux unless a test origDst hook is supplied.
 func (t *Traffic) StartTransparentTCP(cfg TransparentTCPConfig) (string, error) {
-	if t.ProtectedMode() {
+	if t.suppressRaw() {
 		return "", ErrProtectedMode
 	}
 	if !transparentTCPSupported && cfg.origDst == nil {

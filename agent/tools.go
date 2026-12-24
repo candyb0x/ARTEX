@@ -567,8 +567,10 @@ func (t *ToolSet) overviewTaskFields(ctx context.Context) map[string]any {
 			out["task"] = task
 		}
 	}
-	if t.authProtected || authVaultFrom(ctx) != nil {
+	if authVaultFrom(ctx) != nil {
 		t.addAuthSessionOverview(ctx, out)
+	}
+	if t.authProtected || authVaultIsolated(ctx) {
 		return out
 	}
 	// Task credentials (#3): test accounts for this target, user-declared (e.g. a

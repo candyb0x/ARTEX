@@ -58,7 +58,23 @@ type Entry struct {
 	Present    bool       `json:"-"`
 	Proof      Evidence   `json:"-"`
 	Epoch      int64      `json:"-"`
+	// Live credential metadata. Empty SourceKind (legacy rows and offline
+	// fixtures) keeps the original synthetic behavior.
+	SourceKind          string     `json:"source_kind,omitempty"`
+	AuthKind            string     `json:"auth_kind,omitempty"`
+	Host                string     `json:"host,omitempty"`
+	SourceRef           string     `json:"source_ref,omitempty"`
+	ExtractedAt         *time.Time `json:"extracted_at,omitempty"`
+	LastSeenAt          *time.Time `json:"last_seen_at,omitempty"`
+	ReuseReviewRequired bool       `json:"reuse_review_required,omitempty"`
+	IdentityKey         string     `json:"-"`
+	Fingerprint         string     `json:"-"`
+	Label               string     `json:"label,omitempty"`
 }
+
+// Live reports whether this entry holds real extracted material rather than
+// the offline synthetic fixture.
+func (e Entry) Live() bool { return IsLiveSource(e.SourceKind) }
 
 type Binding struct {
 	Entry
@@ -78,8 +94,10 @@ type Task struct {
 
 // Project deadlines on every access even while the retention worker is down.
 func (e *Entry) Project(t Task, now time.Time) {
-	e.Actor = Actor
-	e.Origin = Origin
+	if !e.Live() {
+		e.Actor = Actor
+		e.Origin = Origin
+	}
 	e.CanBind = false
 	switch e.State {
 	case "pending", "verified", "stale", "suspended":
@@ -98,7 +116,7 @@ func (e *Entry) Project(t Task, now time.Time) {
 	switch {
 	case e.State == "expired" || e.State == "retention_ended" || e.State == "suspended" || e.State == "invalid" || e.State == "revoked":
 		e.Reason = "REVOKED"
-	case !e.Present || !e.Proof.Active(now):
+	case !e.proofAvailable(now):
 		e.Reason = "MATERIAL_UNAVAILABLE"
 	case !now.Before(e.Proof.Until.Add(-Margin)):
 		e.Reason = "BINDING_EXPIRED"
@@ -116,6 +134,25 @@ func (e *Entry) Project(t Task, now time.Time) {
 		e.CanBind = true
 		e.Reason = "OK"
 	}
+}
+
+// proofAvailable reports whether the material needed to bind and verify this
+// entry is still present. A live candidate or stale entry keeps its sealed
+// material for operator re-verification; only a verified entry is usable.
+func (e Entry) proofAvailable(now time.Time) bool {
+	if !e.Present {
+		return false
+	}
+	if !e.Live() {
+		return e.Proof.Active(now)
+	}
+	switch e.State {
+	case "pending", "stale":
+		return true
+	case "verified":
+		return e.Proof.Active(now)
+	}
+	return false
 }
 
 func Earliest(t time.Time, more ...time.Time) time.Time {
@@ -146,7 +183,11 @@ func (b *Binding) Decide(t Task, now time.Time, grantValid bool) {
 	case b.State != "verified" || b.Due == nil:
 		b.Reason = "VERIFICATION_REQUIRED"
 	default:
-		b.UseUntil = Earliest(b.RetainUntil, b.Expires.Add(-Margin), b.Proof.Until.Add(-Margin), *b.Due, b.VerifiedAt.Add(Freshness), b.Until)
+		until := Earliest(b.RetainUntil, b.Expires.Add(-Margin), b.Proof.Until.Add(-Margin), *b.Due, b.Until)
+		if !b.Live() {
+			until = Earliest(until, b.VerifiedAt.Add(Freshness))
+		}
+		b.UseUntil = until
 		if t.Deadline != nil {
 			b.UseUntil = Earliest(b.UseUntil, *t.Deadline)
 		}

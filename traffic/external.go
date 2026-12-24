@@ -32,25 +32,44 @@ type ExternalExchange struct {
 // indistinguishable from proxy-captured ones on the Traffic page and in
 // full-text search.
 func (t *Traffic) RecordExternal(e ExternalExchange) error {
-	if t.ProtectedMode() {
-		return ErrProtectedMode
+	_, err := t.RecordRedactedExchange(e, "")
+	return err
+}
+
+// RecordRedactedExchange stores a pre-redacted exchange (such as one sent by
+// managed_http_request) and returns its traffic ID so findings and prove_goal
+// can reference it without ever storing plaintext credentials.
+func (t *Traffic) RecordRedactedExchange(e ExternalExchange, taskID string) (string, error) {
+	if t == nil || t.rawRestricted() {
+		return "", ErrProtectedMode
 	}
 	u, err := url.Parse(e.URL)
 	if err != nil || u.Host == "" {
-		return fmt.Errorf("invalid url %q", e.URL)
+		if t.metadataOnly.Load() {
+			return "", fmt.Errorf("invalid exchange URL")
+		}
+		return "", fmt.Errorf("invalid url %q", e.URL)
+	}
+	if t.metadataOnly.Load() {
+		u = metadataURL(u)
+		e.Method = metadataMethod(e.Method)
+		e.RequestHeaders = nil
+		e.ResponseHeaders = nil
+		e.RequestBody = ""
+		e.ResponseBody = ""
 	}
 	method := strings.ToUpper(strings.TrimSpace(e.Method))
 	if method == "" {
-		return fmt.Errorf("empty method for %q", e.URL)
+		return "", fmt.Errorf("empty method for %q", e.URL)
 	}
 	if !httpguts.ValidHeaderFieldName(method) {
-		return fmt.Errorf("invalid method %q", e.Method)
+		return "", fmt.Errorf("invalid method %q", e.Method)
 	}
 	if err := validateExternalHeaders(e.RequestHeaders); err != nil {
-		return err
+		return "", err
 	}
 	if err := validateExternalHeaders(e.ResponseHeaders); err != nil {
-		return err
+		return "", err
 	}
 	status := e.Status
 	if status == 0 {
@@ -72,21 +91,24 @@ func (t *Traffic) RecordExternal(e ExternalExchange) error {
 	reqB := t.spill([]byte(e.RequestBody), reqCT)
 	respB := t.spill([]byte(e.ResponseBody), respCT)
 
-	n := t.seq.Add(1)
 	now := time.Now()
-	id := fmt.Sprintf("%d-%04d", now.Unix(), n%10000)
+	id := t.newExchangeID(now)
 
-	if err := t.insertExchange(id, now.Unix(), host, method, db.TemplatePath(u.EscapedPath()), u.String(), status, respCT, len(e.RequestBody), len(e.ResponseBody), reqHead, reqB, respHead, respB); err != nil {
+	if err := t.insertExchangeForTask(id, now.Unix(), host, method, db.TemplatePath(u.EscapedPath()), u.String(), status, respCT, len(e.RequestBody), len(e.ResponseBody), reqHead, reqB, respHead, respB, taskID); err != nil {
 		slog.Error("[traffic] failed to ingest external exchange", "url", u.String(), "err", err)
-		return err
+		return "", err
 	}
-	return nil
+	return id, nil
 }
 
 // insertExchange writes the index row, the body row, blob references and the
 // FTS entry inside one transaction. record() and RecordExternal share it so
 // both capture paths stay byte-identical in storage layout.
 func (t *Traffic) insertExchange(id string, ts int64, host, method, urlTemplate, rawURL string, status int, contentType string, reqLen, respLen int, reqHead string, reqB storedBody, respHead string, respB storedBody) error {
+	return t.insertExchangeForTask(id, ts, host, method, urlTemplate, rawURL, status, contentType, reqLen, respLen, reqHead, reqB, respHead, respB, "")
+}
+
+func (t *Traffic) insertExchangeForTask(id string, ts int64, host, method, urlTemplate, rawURL string, status int, contentType string, reqLen, respLen int, reqHead string, reqB storedBody, respHead string, respB storedBody, taskID string) error {
 	tx, err := t.db.Begin()
 	if err != nil {
 		return fmt.Errorf("beginning transaction: %w", err)
@@ -98,9 +120,9 @@ func (t *Traffic) insertExchange(id string, ts int64, host, method, urlTemplate,
 	if _, err := tx.Exec(`DELETE FROM exchange_rewrites WHERE exchange_id=?`, id); err != nil {
 		return fmt.Errorf("clearing rewrite trace: %w", err)
 	}
-	res, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
-VALUES(?,?,?,?,?,?,?,?,?,?,'')`,
-		id, ts, host, method, urlTemplate, rawURL, status, contentType, reqLen, respLen)
+	res, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,task_id)
+VALUES(?,?,?,?,?,?,?,?,?,?,'',?)`,
+		id, ts, host, method, urlTemplate, rawURL, status, contentType, reqLen, respLen, taskID)
 	if err != nil {
 		return fmt.Errorf("writing index: %w", err)
 	}

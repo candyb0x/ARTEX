@@ -45,12 +45,12 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 	if f.Request.Method == http.MethodConnect || f.Request.URL == nil {
 		return
 	}
-	if s.t.ProtectedMode() {
+	if s.t.rawRestricted() {
 		if hasProtectedControlHeader(f.Request.Header) {
 			f.Response = &mproxy.Response{StatusCode: http.StatusBadRequest}
 			return
 		}
-		f.Stream = true
+		f.Stream = s.t.ProtectedMode() || f.Stream
 	}
 	if s.t != nil {
 		s.t.rememberFlowTask(f)
@@ -119,7 +119,7 @@ func (s *sink) pace(f *mproxy.Flow) {
 	defer cancel()
 	host := egress.HostKey(f.Request.URL)
 	if err := egress.Wait(ctx, host); err != nil {
-		if s.t.ProtectedMode() {
+		if s.t.rawRestricted() {
 			slog.Warn("[traffic] protected proxy pacing interrupted")
 			return
 		}

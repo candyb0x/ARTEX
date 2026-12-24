@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -16,90 +17,81 @@ import (
 	"github.com/Autumn-27/artex/db"
 	av "github.com/Autumn-27/artex/internal/authvault"
 	"github.com/Autumn-27/artex/server/perm"
+	"github.com/Autumn-27/artex/traffic"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
 )
-
-// The offline vault is ready only after this lifecycle has completed a
-// successful sweep. Public status never contains user or task identifiers.
-func (s *Server) vaultStatusPayload(p Principal, authenticated bool) vaultResponse {
-	var v *vaultService
-	if s.m != nil {
-		v = s.m.vault
-	}
-	resp := vaultResponse{
-		"enabled": v != nil && v.enabled, "protected": v.protectsInstance(),
-		"state": "disabled", "starting": false, "ready": false, "degraded": false,
-		"degraded_reasons": []string{},
-	}
-	if v == nil {
-		return resp
-	}
-	if !v.enabled {
-		resp["state"] = "locked"
-		return resp
-	}
-
-	running := v.running.Load()
-	cleanup := v.cleanup.snapshot()
-	switch {
-	case !running:
-		resp["state"], resp["degraded"] = "stopped", true
-		resp["degraded_reasons"] = []string{"background_stopped"}
-	case cleanup.Degraded:
-		resp["state"], resp["degraded"] = "degraded", true
-		resp["degraded_reasons"] = []string{"cleanup_failed"}
-	case !cleanup.RunActive || !cleanup.RunSettled || !cleanup.RunSuccess:
-		resp["state"], resp["starting"] = "starting", true
-	default:
-		resp["state"], resp["ready"] = "ready", true
-	}
-	if !authenticated || p.UserID <= 0 || p.Method == AuthLegacyToken || !v.admins[p.UserID] {
-		return resp
-	}
-	resp["background"] = "stopped"
-	if running {
-		resp["background"] = "running"
-	}
-	resp["cleanup_ready"] = cleanup.RunActive && cleanup.RunSettled && cleanup.RunSuccess
-	if !cleanup.LastSuccess.IsZero() {
-		resp["last_cleanup_success"] = cleanup.LastSuccess.UTC().Format(time.RFC3339Nano)
-	}
-	if !cleanup.LastAttempt.IsZero() {
-		resp["last_cleanup_attempt"] = cleanup.LastAttempt.UTC().Format(time.RFC3339Nano)
-	}
-	resp["last_cleanup_error"] = cleanup.FailureReason
-	resp["metrics"] = vaultResponse{
-		"dropped": v.dropped.Load(), "queue_full": v.queueFull.Load(),
-		"write_errors": v.writeErrors.Load(), "cleanup_failures": cleanup.Failures,
-	}
-	return resp
-}
 
 func (s *Server) registerVault(m *apiMux) {
 	s.handle(m, "GET /api/auth-vault/status", perm.Authenticated, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		p, ok := requestPrincipal(r)
-		writeJSON(w, http.StatusOK, s.vaultStatusPayload(p, ok))
+		writeJSON(w, 200, vaultStatusPayload(s, p, ok))
+	})
+	s.handle(m, "GET /api/auth-vault/proxy-ca", perm.Authenticated, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if s.m == nil || s.m.vault == nil || !s.m.vault.enabled || !s.m.vault.live {
+			writeVaultError(w, missingVault)
+			return
+		}
+		p, ok := requestPrincipal(r)
+		if !ok || p.UserID <= 0 || p.Method == AuthLegacyToken || !s.m.vault.isAdmin(p.UserID) {
+			writeVaultError(w, deniedVault)
+			return
+		}
+		tr := s.m.traffic
+		if tr == nil {
+			tr = s.m.vault.traffic
+		}
+		if tr == nil {
+			writeVaultError(w, missingVault)
+			return
+		}
+		pemBytes, err := os.ReadFile(tr.CACertPath())
+		if err != nil {
+			writeVaultError(w, missingVault)
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-pem-file")
+		w.Header().Set("Content-Disposition", `attachment; filename="artex-proxy-ca.pem"`)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(pemBytes)
 	})
 	for pattern, action := range map[string]string{
-		"GET /api/tasks/{id}/auth-observations":             "observations",
-		"PUT /api/tasks/{id}/auth-observations":             "observe",
-		"GET /api/tasks/{id}/auth-sessions":                 "sessions",
-		"POST /api/tasks/{id}/auth-enrollments":             "enroll",
-		"POST /api/tasks/{id}/auth-sessions":                "bind",
-		"POST /api/tasks/{id}/auth-sessions/{bid}/verify":   "verify",
-		"POST /api/tasks/{id}/auth-sessions/{bid}/simulate": "simulate",
-		"DELETE /api/tasks/{id}/auth-sessions/{bid}":        "detach",
-		"GET /api/tasks/{id}/auth-sessions/{bid}/events":    "task_events",
-		"GET /api/auth-vault/entries":                       "entries",
-		"GET /api/auth-vault/entries/{eid}":                 "entry",
-		"GET /api/auth-vault/entries/{eid}/events":          "events",
-		"POST /api/auth-vault/entries/{eid}/suspend":        "suspend",
-		"POST /api/auth-vault/entries/{eid}/resume":         "resume",
-		"DELETE /api/auth-vault/entries/{eid}":              "revoke",
+		"GET /api/tasks/{id}/auth-observations":                "observations",
+		"PUT /api/tasks/{id}/auth-observations":                "observe",
+		"GET /api/tasks/{id}/auth-sessions":                    "sessions",
+		"POST /api/tasks/{id}/auth-enrollments":                "enroll",
+		"POST /api/tasks/{id}/auth-sessions":                   "bind",
+		"POST /api/tasks/{id}/auth-sessions/{bid}/verify":      "verify",
+		"POST /api/tasks/{id}/auth-sessions/{bid}/simulate":    "simulate",
+		"DELETE /api/tasks/{id}/auth-sessions/{bid}":           "detach",
+		"GET /api/tasks/{id}/auth-sessions/{bid}/events":       "task_events",
+		"GET /api/auth-vault/entries":                          "entries",
+		"GET /api/auth-vault/entries/{eid}":                    "entry",
+		"GET /api/auth-vault/entries/{eid}/events":             "events",
+		"POST /api/auth-vault/entries/{eid}/suspend":           "suspend",
+		"POST /api/auth-vault/entries/{eid}/resume":            "resume",
+		"DELETE /api/auth-vault/entries/{eid}":                 "revoke",
+		"PATCH /api/auth-vault/entries/{eid}":                  "edit",
+		"POST /api/auth-vault/entries/{eid}/verify":            "entry_verify",
+		"GET /api/auth-vault/origins":                          "origins",
+		"POST /api/auth-vault/origins":                         "origin_add",
+		"PUT /api/auth-vault/origins/{eid}":                    "origin_update",
+		"DELETE /api/auth-vault/origins/{eid}":                 "origin_delete",
+		"GET /api/auth-vault/acquisitions/pending":             "pending_acquisitions",
+		"GET /api/tasks/{id}/auth-acquisitions":                "acquisitions",
+		"POST /api/tasks/{id}/auth-acquisitions/{aid}/approve": "acquire_approve",
+		"POST /api/tasks/{id}/auth-acquisitions/{aid}/deny":    "acquire_deny",
+		"GET /api/tasks/{id}/auth-policy":                      "policy",
+		"PUT /api/tasks/{id}/auth-policy":                      "policy_set",
 	} {
-		s.handle(m, pattern, perm.Authenticated, func(w http.ResponseWriter, r *http.Request) { s.vaultAPI(w, r, action) })
+		act := action
+		h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { s.vaultAPI(w, r, act) })
+		if act == "verify" || act == "entry_verify" {
+			h = func(w http.ResponseWriter, r *http.Request) { s.vaultVerifyRoute(w, r, act) }
+		}
+		s.handle(m, pattern, perm.Authenticated, h)
 	}
 }
 
@@ -117,6 +109,153 @@ var (
 	staleVault    = vaultError{412, "VERSION_CHANGED"}
 	conflictVault = vaultError{409, "STATE_CONFLICT"}
 )
+
+var vaultTrafficRuntime = func(tr *traffic.Traffic) (present, listening bool, state string) {
+	if tr == nil {
+		return false, false, "missing"
+	}
+	return true, tr.Listening(), tr.ListenerState()
+}
+
+func vaultStatusPayload(s *Server, p Principal, ok bool) vaultResponse {
+	mode := strings.TrimSpace(os.Getenv("ARTEX_AUTH_VAULT"))
+	if mode == "" {
+		mode = "off"
+	}
+	configured := mode != "off"
+	enabled := configured && mode != "locked"
+	live := mode == "live" || mode == "live_strict"
+	strict := mode == "live_strict"
+	protected := mode == "isolated" || mode == "locked"
+
+	var v *vaultService
+	if s != nil && s.m != nil {
+		v = s.m.vault
+	}
+	if v != nil {
+		enabled = v.enabled
+		live = v.enabled && v.live
+		strict = v.enabled && v.strict
+		protected = v.protectsInstance()
+	} else if configured && mode != "off" {
+		// The configured mode still drives the readiness transition when the
+		// service failed to start; enabled is not the same as ready.
+		live = mode == "live" || mode == "live_strict"
+		strict = mode == "live_strict"
+	}
+
+	running := v != nil && v.running.Load()
+	var tr *traffic.Traffic
+	if s != nil && s.m != nil {
+		tr = s.m.traffic
+	}
+	if tr == nil && v != nil {
+		tr = v.traffic
+	}
+	recorder, listening, listenerState := vaultTrafficRuntime(tr)
+
+	cleanup := vaultCleanupSnapshot{}
+	if v != nil {
+		cleanup = v.cleanup.snapshot()
+	} else if s != nil && s.vaultMaint != nil {
+		cleanup = s.vaultMaint.cleanup.snapshot()
+	}
+
+	reasons := []string{}
+	if configured {
+		if v == nil && mode != "off" && mode != "locked" {
+			reasons = append(reasons, "startup_failed")
+		}
+		if enabled && v != nil && !running {
+			reasons = append(reasons, "background_stopped")
+		}
+		if cleanup.Degraded {
+			reasons = append(reasons, "cleanup_failed")
+		}
+		if enabled && live {
+			switch {
+			case !recorder:
+				reasons = append(reasons, "recorder_unavailable")
+			case listenerState == "failed":
+				reasons = append(reasons, "listener_failed")
+			case listenerState == "stopped":
+				reasons = append(reasons, "listener_unavailable")
+			}
+		}
+	}
+	listenerPending := enabled && live && recorder && listenerState == "starting"
+	cleanupPending := enabled && v != nil && running && !cleanup.RunSettled && !cleanup.Degraded
+	starting := enabled && v != nil && running && (listenerPending || cleanupPending)
+	ready := enabled && v != nil && v.enabled && running && cleanup.RunSettled && cleanup.RunSuccess &&
+		len(reasons) == 0 && (!live || listening)
+	background := "unknown"
+	if v != nil {
+		if running {
+			background = "running"
+		} else {
+			background = "stopped"
+		}
+	} else if configured {
+		background = "stopped"
+	}
+	state := "disabled"
+	switch {
+	case !enabled:
+		if mode == "locked" {
+			state = "locked"
+		}
+	case v == nil:
+		state = "degraded"
+	case !running:
+		state = "stopped"
+	case len(reasons) > 0:
+		state = "degraded"
+	case starting:
+		state = "starting"
+	case ready:
+		state = "ready"
+	default:
+		state = "starting"
+	}
+
+	resp := vaultResponse{
+		"configured": configured, "enabled": enabled, "state": state, "starting": starting,
+		"ready": ready, "degraded": len(reasons) > 0, "degraded_reasons": reasons,
+		"protected": protected, "live": live, "strict": strict,
+		"can_manage_origins": false,
+	}
+	isAdmin := v != nil && ok && p.UserID > 0 && p.Method != AuthLegacyToken && v.isAdmin(p.UserID)
+	if live && isAdmin && v != nil && v.enabled {
+		resp["can_manage_origins"] = true
+	}
+	if isAdmin {
+		resp["listening"] = listening
+		resp["listener_state"] = listenerState
+		resp["background"] = background
+		resp["cleanup_ready"] = cleanup.RunSettled && cleanup.RunSuccess
+		if recorder {
+			resp["recorder"] = "available"
+		} else {
+			resp["recorder"] = "missing"
+		}
+		resp["last_cleanup_success"] = nil
+		if !cleanup.LastSuccess.IsZero() {
+			resp["last_cleanup_success"] = cleanup.LastSuccess.UTC().Format(time.RFC3339Nano)
+		}
+		resp["last_cleanup_attempt"] = nil
+		if !cleanup.LastAttempt.IsZero() {
+			resp["last_cleanup_attempt"] = cleanup.LastAttempt.UTC().Format(time.RFC3339Nano)
+		}
+		resp["last_cleanup_error"] = cleanup.FailureReason
+		if v != nil {
+			resp["metrics"] = v.metricsSnapshot()
+		}
+		if tr != nil {
+			resp["proxy_addr"] = tr.ProxyAddr()
+		}
+	}
+	return resp
+}
 
 func writeVaultError(w http.ResponseWriter, err error) {
 	var failure vaultError
@@ -136,18 +275,23 @@ func writeVaultError(w http.ResponseWriter, err error) {
 }
 
 type vaultCall struct {
-	service          *vaultService
-	tx               *sql.Tx
-	ctx              context.Context
-	task             av.Task
-	user             int64
-	login            db.EnrollmentLogin
-	manage           bool
-	now              time.Time
-	action, eid, bid string
-	revision         int64
-	body             []byte
-	affected         []int64
+	service           *vaultService
+	tx                *sql.Tx
+	ctx               context.Context
+	task              av.Task
+	user              int64
+	login             db.EnrollmentLogin
+	manage            bool
+	now               time.Time
+	action, eid, bid  string
+	aid               string
+	auditAction       string
+	auditReason       string
+	revision          int64
+	body              []byte
+	affected          []int64
+	invalidateExtract bool
+	warmOrigin        string
 }
 type vaultResponse = map[string]any
 
@@ -171,7 +315,7 @@ func (s *Server) vaultAPI(w http.ResponseWriter, r *http.Request, action string)
 		return
 	}
 	defer tx.Rollback()
-	c := vaultCall{ctx: ctx, tx: tx, user: p.UserID, service: v, action: action, eid: r.PathValue("eid"), bid: r.PathValue("bid")}
+	c := vaultCall{ctx: ctx, tx: tx, user: p.UserID, service: v, action: action, eid: r.PathValue("eid"), bid: r.PathValue("bid"), aid: r.PathValue("aid")}
 	if action == "enroll" {
 		c.login = db.EnrollmentLogin{SessionID: p.SessionID, ExpiresAt: p.ExpiresAt}
 	}
@@ -182,6 +326,12 @@ func (s *Server) vaultAPI(w http.ResponseWriter, r *http.Request, action string)
 	if err != nil {
 		writeVaultError(w, err)
 		return
+	}
+	if c.invalidateExtract && c.service != nil {
+		c.service.invalidateExtractCache()
+		if c.warmOrigin != "" {
+			c.service.warmExtractOrigin(c.ctx, c.warmOrigin)
+		}
 	}
 	if r.Method != http.MethodGet && c.task.ID != 0 {
 		if task, ok := s.m.Task(strconv.FormatInt(c.task.ID, 10)); ok {
@@ -248,7 +398,8 @@ func (c *vaultCall) execute(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !view || (!manage && c.action != "sessions" && c.action != "observations") {
+	viewOnly := c.action == "sessions" || c.action == "observations" || c.action == "acquisitions" || c.action == "policy"
+	if !view || (!manage && !viewOnly) {
 		return nil, deniedVault
 	}
 	c.manage = manage
@@ -256,6 +407,9 @@ func (c *vaultCall) execute(r *http.Request) (any, error) {
 		if raw != "" && !vaultUUID(raw) {
 			return nil, missingVault
 		}
+	}
+	if c.aid != "" && !vaultUUID(c.aid) {
+		return nil, missingVault
 	}
 	if r.Method == http.MethodGet {
 		c.now = time.Now().UTC()
@@ -272,7 +426,17 @@ func (c *vaultCall) execute(r *http.Request) (any, error) {
 	if err != nil || len(c.body) > 4096 {
 		return nil, invalidVault
 	}
-	if c.action != "enroll" && c.action != "observe" {
+	noRevision := c.action == "enroll" || c.action == "observe" || c.action == "origin_add" ||
+		c.action == "policy_set" || c.action == "acquire_approve" || c.action == "acquire_deny"
+	if c.action == "policy_set" {
+		if raw := strings.Trim(r.Header.Get("If-Match"), "\""); raw != "" {
+			rev, perr := strconv.ParseInt(raw, 10, 64)
+			if perr != nil || rev < 0 {
+				return nil, staleVault
+			}
+			c.revision = rev
+		}
+	} else if !noRevision {
 		c.revision, err = strconv.ParseInt(strings.Trim(r.Header.Get("If-Match"), "\""), 10, 64)
 		if err != nil || c.revision < 1 {
 			return nil, staleVault
@@ -301,13 +465,17 @@ func (c *vaultCall) execute(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err = c.audit("OK"); err != nil {
+	auditReason := "OK"
+	if c.auditReason != "" {
+		auditReason = c.auditReason
+	}
+	if err = c.audit(auditReason); err != nil {
 		return nil, err
 	}
 	// Collect the affected set while holding the version lock. The trigger
 	// marks revoked bindings with this transaction's timestamp.
 	switch c.action {
-	case "suspend", "resume", "verify", "revoke", "simulate":
+	case "suspend", "resume", "verify", "entry_verify", "revoke", "simulate":
 		rows, err := c.tx.QueryContext(c.ctx, `SELECT DISTINCT task_id FROM task_auth_sessions
 			WHERE entry_id=$1 AND task_id<>$2 AND (revoked_at IS NULL OR revoked_at=now())`, c.eid, c.task.ID)
 		if err != nil {
@@ -337,13 +505,42 @@ func vaultUUID(s string) bool {
 	return e == nil && u != uuid.Nil && s == u.String()
 }
 func (c *vaultCall) audit(reason string) error {
+	action := c.action
+	if c.auditAction != "" {
+		action = c.auditAction
+	}
 	_, err := c.tx.ExecContext(c.ctx, `INSERT INTO auth_session_events(entry_id,task_id,actor_id,action,reason)
- VALUES(NULLIF($1,'')::uuid,NULLIF($2::bigint,0),$3,$4,$5)`, c.eid, c.task.ID, c.user, c.action, reason)
+ VALUES(NULLIF($1,'')::uuid,NULLIF($2::bigint,0),$3,$4,$5)`, c.eid, c.task.ID, c.user, action, reason)
 	return err
 }
 
+// The same negative authorization checks apply to the UI and the runtime.
+// An entry outside the current mode or task must never be marked usable.
+func (v *vaultService) allowedInTask(ctx context.Context, tx *sql.Tx, t av.Task, e av.Entry) (bool, error) {
+	if v.live != e.Live() {
+		return false, nil
+	}
+	if !e.Live() {
+		return true, nil
+	}
+	if !v.isAdmin(e.Owner) || t.ID <= 0 || t.Ended || (e.Mode == "task_only" && e.Source != t.ID) {
+		return false, nil
+	}
+	var contract bool
+	if err := tx.QueryRowContext(ctx, `SELECT count(DISTINCT o.owner_user_id)=1 AND COALESCE(bool_and(o.owner_user_id=$2),false)
+ FROM auth_vault_origins o JOIN users u ON u.id=o.owner_user_id
+ WHERE ((o.host_only=true AND o.host=$4) OR (o.host_only=false AND o.origin=$1))
+   AND o.owner_user_id=ANY($3::bigint[]) AND u.disabled_at IS NULL`, e.Origin, e.Owner, v.adminIDs(), e.Host).Scan(&contract); err != nil {
+		return false, err
+	}
+	if !contract {
+		return false, nil
+	}
+	return db.VaultTaskHostAllowed(ctx, tx, t.ID, e.Host)
+}
+
 func (v *vaultService) bindings(ctx context.Context, tx *sql.Tx, t av.Task, now time.Time) ([]av.Binding, error) {
-	rows, err := db.VaultBindings(ctx, tx, t.ID, now)
+	rows, err := db.VaultBindingsInMode(ctx, tx, t.ID, now, v.live)
 	if err != nil {
 		return nil, err
 	}
@@ -358,6 +555,17 @@ func (v *vaultService) bindings(ctx context.Context, tx *sql.Tx, t av.Task, now 
 			approved[b.Grantor] = manage
 		}
 		b.Decide(t, now, approved[b.Grantor] && b.Owner == b.Grantor)
+		if b.Live() {
+			allowed, err := v.allowedInTask(ctx, tx, t, b.Entry)
+			if err != nil {
+				return nil, err
+			}
+			if !allowed {
+				b.Usable = false
+				b.UseUntil = time.Time{}
+				b.Reason = "SCOPE_DENIED"
+			}
+		}
 	}
 	return rows, nil
 }
@@ -407,6 +615,16 @@ func (c *vaultCall) entryViews(entries []av.Entry) ([]vaultEntryView, error) {
 		e.Project(c.task, c.now)
 		var eligible *bool
 		if c.task.ID > 0 {
+			if e.CanBind && e.Live() {
+				allowed, err := c.service.allowedInTask(c.ctx, c.tx, c.task, e)
+				if err != nil {
+					return nil, err
+				}
+				if !allowed {
+					e.CanBind = false
+					e.Reason = "SCOPE_DENIED"
+				}
+			}
 			if linked[e.ID] && e.CanBind {
 				e.CanBind = false
 				e.Reason = "ALREADY_BOUND"
@@ -419,6 +637,9 @@ func (c *vaultCall) entryViews(entries []av.Entry) ([]vaultEntryView, error) {
 }
 
 func (c *vaultCall) read(r *http.Request) (any, error) {
+	if reply, handled, err := c.readLive(r); handled {
+		return reply, err
+	}
 	switch c.action {
 	case "observations":
 		if !c.service.protectsInstance() {
@@ -429,10 +650,14 @@ func (c *vaultCall) read(r *http.Request) (any, error) {
 	case "sessions":
 		list, err := c.service.bindings(c.ctx, c.tx, c.task, c.now)
 		for i := range list {
-			list[i].CanVerify = c.manage && list[i].Owner == c.user
+			list[i].CanVerify = c.manage && list[i].Owner == c.user && list[i].Reason != "SCOPE_DENIED" && (!list[i].Live() || c.service.isAdmin(c.user))
 		}
 		isolated := c.service.protectsInstance()
-		return vaultResponse{"enabled": true, "synthetic": true, "protected": isolated, "can_manage": c.manage, "observations_enabled": isolated && c.task.Observe, "sessions": list}, err
+		policy, perr := db.VaultTaskPolicy(c.ctx, c.tx, c.task.ID)
+		if perr != nil {
+			return nil, perr
+		}
+		return vaultResponse{"enabled": true, "synthetic": !c.service.live, "live": c.service.live, "protected": isolated, "can_manage": c.manage, "observations_enabled": isolated && c.task.Observe, "auto_bind_vault_scope": policy.AutoBindVaultScope, "policy_revision": policy.Revision, "sessions": list}, err
 	case "entries":
 		query := r.URL.Query()
 		ended := false
@@ -452,11 +677,11 @@ func (c *vaultCall) read(r *http.Request) (any, error) {
 			}
 			cursor = &s
 		}
-		list, err := db.VaultEntriesByState(c.ctx, c.tx, c.user, c.now, cursor, ended)
+		list, err := db.VaultEntriesInMode(c.ctx, c.tx, c.user, c.now, cursor, c.service.live, ended)
 		if err != nil {
 			return nil, err
 		}
-		data := vaultResponse{"synthetic": true}
+		data := vaultResponse{"synthetic": !c.service.live, "live": c.service.live}
 		if len(list) > 100 {
 			list = list[:100]
 			data["next"] = list[99].ID
@@ -469,6 +694,9 @@ func (c *vaultCall) read(r *http.Request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
+		if e.Live() != c.service.live {
+			return nil, missingVault
+		}
 		views, err := c.entryViews([]av.Entry{e})
 		if err != nil {
 			return nil, err
@@ -477,11 +705,11 @@ func (c *vaultCall) read(r *http.Request) (any, error) {
 	case "events":
 		// History needs the owner check but never needs to open a marker.
 		var ok bool
-		if err := c.tx.QueryRowContext(c.ctx, "SELECT true FROM auth_vault_entries WHERE id=$1 AND owner_user_id=$2", c.eid, c.user).Scan(&ok); err != nil {
+		if err := c.tx.QueryRowContext(c.ctx, "SELECT true FROM auth_vault_entries WHERE id=$1 AND owner_user_id=$2 AND (source_kind<>'synthetic')=$3", c.eid, c.user, c.service.live).Scan(&ok); err != nil {
 			return nil, err
 		}
 	case "task_events":
-		err := c.tx.QueryRowContext(c.ctx, "SELECT entry_id::text FROM task_auth_sessions WHERE task_id=$1 AND id=$2", c.task.ID, c.bid).Scan(&c.eid)
+		err := c.tx.QueryRowContext(c.ctx, "SELECT b.entry_id::text FROM task_auth_sessions b JOIN auth_vault_entries e ON e.id=b.entry_id WHERE b.task_id=$1 AND b.id=$2 AND (e.source_kind<>'synthetic')=$3", c.task.ID, c.bid, c.service.live).Scan(&c.eid)
 		if err != nil {
 			return nil, err
 		}

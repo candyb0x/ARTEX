@@ -42,7 +42,7 @@ func (t *Traffic) newRawUDPDatagramID(ts time.Time) string {
 // Payloads above previewBytes are spilled atomically via spillRawDir.
 // It never writes to the HTTP exchanges table.
 func (t *Traffic) RecordRawUDPDatagram(rec RawUDPCapture, previewBytes int) (string, error) {
-	if t.ProtectedMode() {
+	if t.suppressRaw() {
 		return "", ErrProtectedMode
 	}
 	if t == nil || t.db == nil {

@@ -14,7 +14,7 @@ import (
 // passwords or raw traffic) or write new transcripts or compression archives.
 // SessionID remains available for accounting independently of persistence.
 func configureSessionHistory(ctx context.Context, opts *agentcore.Options, store *transcript.Store, noaEnabled func() bool, dir, id string) {
-	if authVaultFrom(ctx) != nil {
+	if authVaultIsolated(ctx) {
 		opts.Transcript = nil
 		return
 	}

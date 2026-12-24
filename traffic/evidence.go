@@ -47,7 +47,7 @@ func (t *Traffic) ExchangeExists(ctx context.Context, id string) (bool, error) {
 }
 
 func (t *Traffic) ReadEvidence(ctx context.Context, ids []string, consume func(EvidenceExchange) error) error {
-	if t.ProtectedMode() {
+	if t.rawRestricted() {
 		return ErrProtectedMode
 	}
 	if t == nil {

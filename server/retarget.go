@@ -30,6 +30,7 @@ func (s *Server) RetargetTask(ctx context.Context, taskID, oldHost, newBaseURL s
 	if err != nil {
 		return nil, 0, err
 	}
+	s.m.vault.invalidateExtractCache()
 	s.m.mu.Lock()
 	t.Goal = res.UpdatedGoal
 	s.m.mu.Unlock()

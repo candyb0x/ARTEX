@@ -3,13 +3,20 @@ package db
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
+
+	av "github.com/Autumn-27/artex/internal/authvault"
 )
 
-// The fixture tag distinguishes row-bound markers from legacy column-only encryption.
-const boundMarkerPrefix = secretPrefix + "fixture:"
+// The database contract requires the enc:v1: prefix. The additional tags are
+// outside the base64 alphabet and select the row-bound envelope format.
+const (
+	boundMarkerPrefix     = secretPrefix + "fixture:"
+	boundCredentialPrefix = secretPrefix + "credential:"
+)
 
 type vaultMarkerRow struct {
 	id, entry string
@@ -46,6 +53,33 @@ func (b *secretBox) openMarker(row vaultMarkerRow, raw string) (string, error) {
 	return plain, nil
 }
 
+func credentialRowAAD(row vaultMarkerRow) string {
+	return fmt.Sprintf("%s/credential/%s/%s/%d", colVaultMarker.aad(), row.id, row.entry, row.version)
+}
+
+func (b *secretBox) sealCredential(row vaultMarkerRow, plain string) (string, error) {
+	if row.id == "" || row.entry == "" || row.version <= 0 || plain == "" {
+		return "", errVaultMarker
+	}
+	sealed, err := b.encrypt(credentialRowAAD(row), plain)
+	if err != nil {
+		return "", err
+	}
+	return boundCredentialPrefix + strings.TrimPrefix(sealed, secretPrefix), nil
+}
+
+func (b *secretBox) openCredential(row vaultMarkerRow, raw string) (string, error) {
+	ciphertext, ok := strings.CutPrefix(raw, boundCredentialPrefix)
+	if !ok {
+		return "", errVaultMarker
+	}
+	plain, err := b.decrypt(credentialRowAAD(row), secretPrefix+ciphertext)
+	if err != nil {
+		return "", errVaultMarker
+	}
+	return plain, nil
+}
+
 // Only startup and key rotation may read the old column-only encryption.
 // The marker inside the envelope is still verified on every logical read.
 // Rewrapping never changes version state, login deadlines or authorization.
@@ -59,6 +93,8 @@ func rewrapVaultMarkers(ctx context.Context, tx *sql.Tx, oldBox, newBox *secretB
 	type update struct {
 		row           vaultMarkerRow
 		before, after string
+		credential    bool
+		payload       *av.CredentialPayload
 	}
 	var changes []update
 	for rows.Next() {
@@ -73,6 +109,23 @@ func rewrapVaultMarkers(ctx context.Context, tx *sql.Tx, oldBox, newBox *secretB
 			if err == nil && oldBox == newBox {
 				continue
 			}
+		case strings.HasPrefix(u.before, boundCredentialPrefix):
+			plain, err = oldBox.openCredential(u.row, u.before)
+			if err == nil {
+				u.credential = true
+				var env credentialEnvelope
+				if json.Unmarshal([]byte(plain), &env) == nil {
+					u.payload = &env.Payload
+				}
+			}
+			if err == nil && oldBox == newBox && u.payload != nil {
+				// Re-verify the row on startup but leave ciphertext and
+				// fingerprint untouched when the key is unchanged.
+				if _, ferr := newBox.credentialFingerprint(*u.payload); ferr != nil {
+					return 0, errVaultMarker
+				}
+				continue
+			}
 		case isEncrypted(u.before):
 			plain, err = oldBox.open(colVaultMarker, u.before)
 		default:
@@ -81,7 +134,11 @@ func rewrapVaultMarkers(ctx context.Context, tx *sql.Tx, oldBox, newBox *secretB
 		if err != nil {
 			return 0, errVaultMarker
 		}
-		u.after, err = newBox.sealMarker(u.row, plain)
+		if u.credential {
+			u.after, err = newBox.sealCredential(u.row, plain)
+		} else {
+			u.after, err = newBox.sealMarker(u.row, plain)
+		}
 		if err != nil {
 			return 0, err
 		}
@@ -99,6 +156,16 @@ func rewrapVaultMarkers(ctx context.Context, tx *sql.Tx, oldBox, newBox *secretB
 		}
 		if n, err := result.RowsAffected(); err != nil || n != 1 {
 			return 0, errors.New("vault marker changed during rewrap")
+		}
+		if u.credential && u.payload != nil {
+			fp, ferr := newBox.credentialFingerprint(*u.payload)
+			if ferr != nil {
+				return 0, errVaultMarker
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE auth_vault_entries SET fingerprint=$2
+ WHERE id=$1 AND source_kind IN ('proxy','manual')`, u.row.entry, fp); err != nil {
+				return 0, err
+			}
 		}
 	}
 	return len(changes), nil

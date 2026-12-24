@@ -162,7 +162,7 @@ func replayInvalid(format string, args ...any) error {
 // negotiated: the edited headers go out as given, without an Accept-Encoding
 // added by the transport.
 func (t *Traffic) Replay(ctx context.Context, req ReplayRequest) (ReplayResult, error) {
-	if t.ProtectedMode() {
+	if t.suppressRaw() {
 		return ReplayResult{}, ErrProtectedMode
 	}
 	method := strings.TrimSpace(req.Method)

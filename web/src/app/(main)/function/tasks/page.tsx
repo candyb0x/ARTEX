@@ -123,7 +123,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useQueryState } from "@/hooks/use-query-state";
 import { intlLocale, t } from "@/i18n";
-import { api, TaskLaunchUnconfirmedError } from "@/lib/api";
+import { api, newRequestKey, TaskLaunchUnconfirmedError } from "@/lib/api";
 import { vaultProtected, vaultStatus } from "@/lib/auth-vault";
 import { COVERAGE_PROFILES } from "@/lib/coverage-frontier";
 import { formatBytes, formatTokens } from "@/lib/format";
@@ -154,7 +154,11 @@ import {
   concurrencySettingsDialogReducer,
   initialConcurrencySettingsDialogState,
 } from "./_state/concurrency-settings-dialog.reducer";
-import { createTaskSheetReducer, initialCreateTaskSheetState } from "./_state/create-task-sheet.reducer";
+import {
+  createTaskSheetReducer,
+  initialCreateTaskSheetState,
+  taskCreateIntentKey,
+} from "./_state/create-task-sheet.reducer";
 import { initialTaskArchivesPanelState, taskArchivesPanelReducer } from "./_state/task-archives-panel.reducer";
 import { bulkControlling, initTasksPageState, moveTaskCategory, tasksPageReducer } from "./_state/tasks-page.reducer";
 
@@ -934,6 +938,7 @@ export default function TasksPage() {
               <CreateTaskSheet
                 tasks={tasks}
                 categories={categories}
+                liveVault={vault.isSuccess && vault.data.live === true}
                 onCreated={refreshCategoriesAndTasks}
                 onCategoriesChanged={refreshCategoriesAndTasks}
               />
@@ -3186,11 +3191,13 @@ function CategoryManagementSheet({
 function CreateTaskSheet({
   tasks,
   categories,
+  liveVault = false,
   onCreated,
   onCategoriesChanged,
 }: {
   tasks: Task[];
   categories: TaskCategory[];
+  liveVault?: boolean;
   onCreated: () => void;
   onCategoriesChanged: () => void;
 }) {
@@ -3229,6 +3236,7 @@ function CreateTaskSheet({
     targetGateMode,
     turbo,
     credentials,
+    autoBindVaultScope,
   } = form;
   const { profiles, companies } = state.options;
   const { pending: creating } = state.requests.create;
@@ -3236,6 +3244,7 @@ function CreateTaskSheet({
   const { pending: uploading } = state.requests.upload;
   const { count: uploadCount } = state.upload;
   const draftIdRef = React.useRef<string>("");
+  const createIntentRef = React.useRef<{ key: string; signature: string } | null>(null);
   const fileInputRef = React.useRef<HTMLInputElement>(null);
   const sheetContentRef = React.useRef<HTMLDivElement>(null);
   // Template controls unmount with the sheet content; keep their drafts here.
@@ -3290,7 +3299,7 @@ function CreateTaskSheet({
     try {
       const timeoutSec = Math.max(0, Math.floor(Number(timeoutMin) || 0)) * 60;
       const heartbeatSec = Math.max(10, Math.floor(Number(heartbeatMin) || 10)) * 60; // minimum 10min, matching the backend's normalization
-      await api.createTask({
+      const input = {
         name: name.trim(),
         categoryId: categoryID,
         description: description.trim(),
@@ -3303,10 +3312,11 @@ function CreateTaskSheet({
         seedFirstIntent,
         planHeartbeatSeconds: heartbeatSec,
         coverageEnabled,
-        taskMode: taskMode === "coverage" ? "coverage" : undefined,
+        taskMode: taskMode === "coverage" ? ("coverage" as const) : undefined,
         coverageProfile: taskMode === "coverage" ? coverageProfile : undefined,
         targetGate: targetGateMode === "auto" ? undefined : targetGateMode === "on",
         turbo, // always sent explicitly because the server defaults omitted turbo to true
+        autoBindVaultScope: liveVault && autoBindVaultScope ? true : undefined,
         interceptRules: interceptRules
           .map((r) => ({ ...r, pattern: r.pattern.trim() }))
           .filter((r) => r.pattern !== ""),
@@ -3318,9 +3328,14 @@ function CreateTaskSheet({
             note: c.note?.trim() ?? "",
           }))
           .filter((c) => c.domain !== "" && c.username !== ""),
-      });
+      };
+      const signature = JSON.stringify(input);
+      const intent = taskCreateIntentKey(createIntentRef.current, signature, newRequestKey);
+      createIntentRef.current = intent;
+      await api.createTask(input, intent.key);
       toast.success(t("Task created"));
       dispatch({ type: "taskCreated" });
+      createIntentRef.current = null;
       draftIdRef.current = "";
       onCreated();
     } catch (e) {
@@ -3336,7 +3351,13 @@ function CreateTaskSheet({
   }
 
   return (
-    <Sheet open={open} onOpenChange={(nextOpen) => dispatch({ type: "openChanged", open: nextOpen })}>
+    <Sheet
+      open={open}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) createIntentRef.current = null;
+        dispatch({ type: "openChanged", open: nextOpen });
+      }}
+    >
       <SheetTrigger asChild>
         <Button size="sm">
           <PlusIcon /> {t("New task")}
@@ -3582,6 +3603,27 @@ function CreateTaskSheet({
                     "Test accounts reused by the agent for authenticated testing. Leave the password empty to have the agent register that account itself and record the password it chose. Use dedicated test accounts only — anything declared here is sent to the configured LLM provider during the task.",
                   )}
                 </FieldDescription>
+              </Field>
+            )}
+            {liveVault && (
+              <Field>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="grid gap-0.5">
+                    <FieldLabel htmlFor="task-auto-bind-vault">{t("Auto-bind vault sessions")}</FieldLabel>
+                    <FieldDescription>
+                      {t(
+                        "Allow this task to bind verified reusable sessions for approved hosts without another approval.",
+                      )}
+                    </FieldDescription>
+                  </div>
+                  <Switch
+                    id="task-auto-bind-vault"
+                    checked={autoBindVaultScope}
+                    onCheckedChange={(checked) =>
+                      dispatch({ type: "formFieldChanged", patch: { autoBindVaultScope: checked } })
+                    }
+                  />
+                </div>
               </Field>
             )}
             {protection.isSuccess && protection.data && (

@@ -65,6 +65,8 @@ export type CreateTaskForm = {
   turbo: boolean;
   /** Test accounts declared at creation (#3); an empty password = the agent registers that account and records it. */
   credentials: TaskCredentialInput[];
+  /** Auto-bind verified reusable vault sessions whose host falls in approved task scope (live vault mode only). */
+  autoBindVaultScope: boolean;
 };
 
 export type CreateTaskOptions = {
@@ -122,6 +124,7 @@ export const initialCreateTaskForm: CreateTaskForm = {
   targetGateMode: "auto",
   turbo: true,
   credentials: [],
+  autoBindVaultScope: false,
 };
 
 export const initialCreateTaskSheetState: CreateTaskSheetState = {
@@ -182,4 +185,15 @@ export function createTaskSheetReducer(
     case "taskCreated":
       return { ...state, open: false, form: initialCreateTaskForm, upload: { ...state.upload, count: 0 } };
   }
+}
+
+// taskCreateIntentKey keeps the same idempotency key while the exact same
+// submission is retried; changing the form or starting a new intent gets a new key.
+export function taskCreateIntentKey(
+  current: { key: string; signature: string } | null,
+  signature: string,
+  makeKey: () => string,
+): { key: string; signature: string } {
+  if (current && current.signature === signature) return current;
+  return { key: makeKey(), signature };
 }

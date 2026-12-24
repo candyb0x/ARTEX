@@ -132,6 +132,8 @@ type secretBox struct {
 	aead cipher.AEAD
 	// proxyPoolHashKey keys the proxy pool's address uniqueness hash.
 	proxyPoolHashKey []byte
+	// vaultFingerprintKey keys the HMAC fingerprints of live vault material.
+	vaultFingerprintKey []byte
 }
 
 var activeSecretBox atomic.Pointer[secretBox]
@@ -139,6 +141,10 @@ var activeSecretBox atomic.Pointer[secretBox]
 // trafficTraceDomain separates the rewrite-trace fingerprint key from the
 // secret key it is derived from.
 const trafficTraceDomain = "artex-traffic-trace"
+
+// vaultFingerprintDomain derives the HMAC key that makes stored credential
+// fingerprints irreversible yet queryable for deduplication and rotation.
+const vaultFingerprintDomain = "artex-vault-fingerprint"
 
 var trafficTraceKey atomic.Pointer[[]byte]
 
@@ -165,7 +171,7 @@ func newSecretBox(key []byte) (*secretBox, error) { // key: 32 bytes, see parseS
 		return nil, err
 	}
 	aead, err := cipher.NewGCM(block)
-	return &secretBox{aead: aead, proxyPoolHashKey: deriveSubKey(key, proxyPoolHashDomain)}, err
+	return &secretBox{aead: aead, proxyPoolHashKey: deriveSubKey(key, proxyPoolHashDomain), vaultFingerprintKey: deriveSubKey(key, vaultFingerprintDomain)}, err
 }
 
 func isEncrypted(v string) bool { return strings.HasPrefix(v, secretPrefix) }

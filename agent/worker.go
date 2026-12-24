@@ -648,7 +648,7 @@ func (w *Worker) ExecuteWithMessage(ctx context.Context, name string, taskID int
 
 func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, intent *db.Node, hooks harness.HookRunner, emit func(db.Activity), enr EnrichTrigger, notifyFinding func(int64, string), requestID, message string) (harness.TerminalReason, WriteCounts, error) {
 	tsx := NewToolSet(ts, name)
-	tsx.authProtected = authVaultFrom(ctx) != nil
+	tsx.authProtected = authVaultIsolated(ctx)
 	if turboFromContext(ctx) && !gateConstantEnvExplicit() {
 		tsx.SetGateConstantStrict(false)
 	}
@@ -732,8 +732,8 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		promptCA = "" // the legacy traffic tools are unavailable in protected runs
 	}
 	staticPart, dynamicTail := workerSystemParts(w.proxyAddr, promptCA, w.workDir, runDir)
-	if tsx.authProtected {
-		staticPart += authVaultNotice
+	if authVaultFrom(ctx) != nil {
+		staticPart += authVaultNoticeFor(ctx)
 	}
 	dynamicTail += frameLessonsBlock(w.lessonsBlock)
 	if w.wantConstraints() {
