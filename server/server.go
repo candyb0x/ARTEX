@@ -2029,6 +2029,15 @@ type taskCredentialReq struct {
 	Note     string `json:"note"`
 }
 
+func writeTaskLaunchUnconfirmed(w http.ResponseWriter, id string) {
+	writeJSON(w, http.StatusConflict, map[string]any{
+		"code":         "TASK_LAUNCH_UNCONFIRMED",
+		"error":        "Task #" + id + " exists, but scheduler receipt is unconfirmed. Check the existing task before creating another.",
+		"task_id":      id,
+		"launch_state": "unconfirmed",
+	})
+}
+
 func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	var req createTaskReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -2137,7 +2146,10 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	}
 	// Shared post-create flow (seed + seed intent + background goal decomposition + engine.Run), reusing the same launchTask as spawn_task.
 	// launchTask is async internally and never blocks the UI — goal decomposition visibly proceeds in the background.
-	s.launchTask(t, req.Description+" "+req.Goal, req.SeedFirstIntent != nil && *req.SeedFirstIntent)
+	if !s.launchTask(t, req.Description+" "+req.Goal, req.SeedFirstIntent != nil && *req.SeedFirstIntent) {
+		writeTaskLaunchUnconfirmed(w, t.ID)
+		return
+	}
 	writeJSON(w, 201, taskDTO(t, s.resolvedTaskStatus(t)))
 }
 

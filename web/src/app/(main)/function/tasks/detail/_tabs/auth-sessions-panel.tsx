@@ -159,6 +159,12 @@ function reasonLabel(reason: string) {
       return t("Source unavailable");
     case "BINDING_REQUIRED":
       return t("Unlinked");
+    case "INCONCLUSIVE":
+      return t("Verification inconclusive");
+    case "REQUEST_TIMEOUT":
+      return t("Request timeout");
+    case "VERSION_CHANGED":
+      return t("Version changed");
     case "BUSY":
       return t("please retry later");
     default:
@@ -170,7 +176,7 @@ function SessionSummary({ entry }: { entry: VaultEntry }) {
   return (
     <div className="grid min-w-0 gap-1 text-muted-foreground text-xs">
       <div className="flex flex-wrap items-center gap-2">
-        <code className="font-medium text-foreground text-sm">{entry.actor_ref}</code>
+        <code className="font-medium text-foreground text-sm">{entry.actor_ref || "–"}</code>
         <Badge variant="secondary">{stateLabel(entry.state)}</Badge>
         <Badge variant="outline">{entry.custody_mode === "reusable" ? t("Reusable") : t("Single task")}</Badge>
         <span className="break-all">
