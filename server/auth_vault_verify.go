@@ -1043,6 +1043,13 @@ func (v *vaultService) prepareEntryVerification(ctx context.Context, owner int64
 	if !v.isAdmin(owner) {
 		return nil, deniedVault
 	}
+	denied, err := db.VaultHostDenied(ctx, tx, v.adminIDs(), e.Origin, e.Host)
+	if err != nil {
+		return nil, err
+	}
+	if denied {
+		return nil, vaultError{409, "SCOPE_DENIED"}
+	}
 	contract, err := db.VaultOriginFor(ctx, tx, owner, e.Origin, e.Host)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {

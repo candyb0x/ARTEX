@@ -2,14 +2,17 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/server/perm"
+	"github.com/Autumn-27/artex/traffic"
 	"github.com/google/uuid"
 )
 
@@ -28,7 +31,7 @@ func TestVaultModesIndependentOfHistory(t *testing.T) {
 		mode             string
 		enabled, protect bool
 	}{
-		{"synthetic", true, false}, {"locked", false, true}, {"off", false, false}, {"isolated", true, true}, {"", false, false},
+		{"synthetic", true, false}, {"locked", false, true}, {"off", false, false}, {"isolated", true, true}, {"", true, false}, {"live", true, false},
 	} {
 		t.Run("mode_"+tc.mode, func(t *testing.T) {
 			t.Setenv("ARTEX_AUTH_VAULT", tc.mode)
@@ -84,6 +87,41 @@ func TestVaultModesIndependentOfHistory(t *testing.T) {
 				if m.withVault(ctx, fmt.Sprint(f.a), "") != ctx || m.withVault(ctx, "", "") != ctx {
 					t.Fatal("unrelated run enrolled in simulator")
 				}
+			}
+		})
+	}
+}
+
+func TestVaultRecorderBeforeObserver(t *testing.T) {
+	for _, mode := range []string{"live", "live_strict"} {
+		t.Run(mode, func(t *testing.T) {
+			open, dir := selectTrafficStore(&vaultService{enabled: true, live: true, strict: mode == "live_strict"})
+			store, err := open(t.TempDir()+"/"+dir, "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			// The store itself must apply the policy, even before any observers exist.
+			err = store.RecordExternal(traffic.ExternalExchange{
+				Method: "GET", URL: "https://example.invalid/path-marker?q=query-marker", Status: 200,
+				RequestHeaders: map[string]string{"X-Inert": "header-marker"}, ResponseBody: "body-marker",
+			})
+			if mode == "live_strict" {
+				if !errors.Is(err, traffic.ErrProtectedMode) {
+					t.Fatal("strict store did not reject the record", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			rows, err := store.Search("", 0, 10)
+			if err != nil || len(rows) != 1 {
+				t.Fatal(len(rows), err)
+			}
+			req, resp, err := store.Get(rows[0].ID)
+			if err != nil || !strings.Contains(rows[0].URL+req+resp, "body-marker") {
+				t.Fatal("ordinary live mode should keep full traffic monitoring alongside parallel auth capture", err)
 			}
 		})
 	}

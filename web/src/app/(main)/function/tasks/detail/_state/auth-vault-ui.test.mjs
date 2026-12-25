@@ -75,7 +75,12 @@ const { QueryClientProvider } = await import("@tanstack/react-query");
 const { Toaster } = await import("@/components/ui/sonner");
 const { toast: sonnerToast } = await import("sonner");
 const { createQueryClient } = await import("@/lib/query/client");
-const { AuthSessionsPanel } = await import("../_tabs/auth-sessions-panel.tsx");
+const { AuthSessionsPanel, LiveTaskControls, VaultDenylistCard, VaultOriginsCard } = await import(
+  "../_tabs/auth-sessions-panel.tsx"
+);
+const { AUTH_CHANGE_EVENT_NAME } = await import("@/lib/auth");
+const { initialCreateTaskForm } = await import("../../_state/create-task-sheet.reducer.ts");
+const { queryKeys } = await import("@/lib/query/keys");
 const { vaultMutationNotice } = await import("@/lib/auth-vault");
 const SessionVaultPage = (await import("../../../auth-vault/page.tsx")).default;
 
@@ -159,6 +164,606 @@ function text(root) {
 function findButton(root, label) {
   return [...root.container.querySelectorAll("button")].find((button) => button.textContent?.trim() === label);
 }
+
+const exclusion = {
+  id: "22222222-2222-4333-8444-555555555555",
+  match_kind: "domain",
+  pattern: "sample.invalid",
+  normalized: "sample.invalid",
+  note: "test-only",
+  revision: 1,
+};
+
+test("task auto-bind defaults on for live tasks and cannot be edited without explicit permission", async () => {
+  assert.equal(initialCreateTaskForm.autoBindVaultScope, true);
+  const calls = setupFetch(() => json({ acquisitions: [], total: 0 }));
+  const vault = { can_manage_task_policy: false, auto_bind_vault_scope: false };
+  const m = await mount(React.createElement(LiveTaskControls, { taskId: "17", vault, busy: false }));
+  try {
+    await waitFor(() => text(m).includes("No pending requests"), "read-only policy");
+    const toggle = m.container.querySelector('[role="switch"]');
+    assert.ok(!toggle || toggle.disabled);
+    assert.ok(calls.every((call) => call.method === "GET"));
+  } finally {
+    await m.unmount();
+  }
+});
+
+test("a denied refresh clears rules, controls and drafts without clearing unrelated cache entries", async () => {
+  let denied = false;
+  const calls = setupFetch(() =>
+    denied ? json({ error: "ACCESS_DENIED" }, 403) : json({ live: true, denylist: [exclusion] }),
+  );
+  const m = await mount(React.createElement(VaultDenylistCard));
+  const key = [...queryKeys.authVault("owner"), "denylist"];
+  try {
+    m.client.setQueryData(["unrelated"], 123);
+    await waitFor(() => text(m).includes(exclusion.pattern), "rule");
+    await act(async () => click(findButton(m, "Edit")));
+    assert.equal(m.container.querySelector("input").value, exclusion.pattern);
+    denied = true;
+    await act(async () => {
+      await m.client.invalidateQueries({ queryKey: key });
+    });
+    await waitFor(() => m.container.querySelector("[role=alert]"), "permission error");
+    assert.equal(m.client.getQueryData(key), undefined);
+    assert.ok(!text(m).includes(exclusion.pattern));
+    assert.ok(!findButton(m, "Edit") && !findButton(m, "Delete"));
+    assert.equal(m.container.querySelector("input"), null);
+    denied = false;
+    await act(async () => click(findButton(m, "Retry")));
+    await waitFor(() => text(m).includes(exclusion.pattern), "reloaded list");
+    assert.equal(m.container.querySelector("input").value, "");
+    assert.equal(m.client.getQueryData(["unrelated"]), 123);
+    assert.ok(calls.every((call) => call.method === "GET"));
+  } finally {
+    await m.unmount();
+  }
+});
+
+test("a denied write hides the editor immediately", async () => {
+  const calls = setupFetch(({ method }) =>
+    method === "GET" ? json({ live: true, denylist: [exclusion] }) : json({ error: "ACCESS_DENIED" }, 403),
+  );
+  const m = await mount(React.createElement(VaultDenylistCard));
+  try {
+    await waitFor(() => findButton(m, "Delete"), "editable rule");
+    await act(async () => click(findButton(m, "Delete")));
+    await waitFor(() => m.container.querySelector("[role=alert]"), "rejected write");
+    assert.equal(m.container.querySelector("input"), null);
+    assert.ok(!findButton(m, "Edit") && !findButton(m, "Delete"));
+    assert.ok(!text(m).includes(exclusion.pattern));
+    assert.equal(calls.filter((call) => call.method !== "GET").length, 1);
+  } finally {
+    await m.unmount();
+  }
+});
+
+test("only a valid empty list displays the empty state", async () => {
+  for (const denylist of [undefined, null, {}, [{}], [{ ...exclusion, revision: 0 }], []]) {
+    setupFetch(() => json({ live: true, denylist }));
+    const m = await mount(React.createElement(VaultDenylistCard));
+    try {
+      const empty = () => text(m).includes("No denylist rules");
+      await waitFor(() => empty() || m.container.querySelector("[role=alert]"), "list response");
+      assert.equal(empty(), Array.isArray(denylist) && denylist.length === 0);
+    } finally {
+      await m.unmount();
+    }
+  }
+});
+
+test("a 409 delete conflict keeps the rule and editor visible", async () => {
+  const calls = setupFetch(({ method }) =>
+    method === "GET" ? json({ live: true, denylist: [exclusion] }) : json({ error: "STATE_CONFLICT" }, 409),
+  );
+  const m = await mount(React.createElement(VaultDenylistCard));
+  try {
+    await waitFor(() => findButton(m, "Delete"), "editable rule");
+    await act(async () => click(findButton(m, "Delete")));
+    await waitFor(() => calls.filter((call) => call.method !== "GET").length === 1, "conflict write");
+    assert.deepEqual(
+      calls.filter((call) => call.method !== "GET").map((call) => call.method),
+      ["DELETE"],
+    );
+    assert.equal(m.container.querySelector("[role=alert]"), null);
+    assert.ok(text(m).includes(exclusion.pattern));
+    assert.ok(findButton(m, "Delete"));
+  } finally {
+    await m.unmount();
+  }
+});
+
+const originRow = {
+  id: exclusion.id,
+  origin: "https://sample.invalid",
+  host: "sample.invalid",
+  host_only: false,
+  auth_headers: "",
+  ignore_cookies: "",
+  verify_url: "",
+  verify_method: "GET",
+  verify_status: 204,
+  verify_body_path: "",
+  verify_expected: "",
+  verify_ttl_seconds: 600,
+  auto_verify: false,
+  revision: 1,
+};
+
+async function press(m, label, index = 0) {
+  const button = [...m.container.querySelectorAll("button")].filter((b) => b.textContent.trim() === label)[index];
+  assert.ok(button && !button.disabled, label);
+  await act(async () => click(button));
+  await flush();
+}
+
+async function enterText(input, value) {
+  // Dispatch the native event so React sees a real change, even when testing a late input event.
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set.call(input, value);
+    input.dispatchEvent(new window.Event("input", { bubbles: true }));
+  });
+}
+
+function writes(calls) {
+  return calls.filter((call) => call.method !== "GET");
+}
+
+test("POST 409 leaves the typed rule and the list in add mode", async () => {
+  const calls = setupFetch(({ method }) =>
+    method === "GET" ? json({ live: true, denylist: [exclusion] }) : json({ error: "STATE_CONFLICT" }, 409),
+  );
+  const m = await mount(React.createElement(VaultDenylistCard));
+  try {
+    await waitFor(() => findButton(m, "Add rule"));
+    await enterText(m.container.querySelector("input"), exclusion.pattern);
+    await press(m, "Add rule");
+    await waitFor(() => calls.length >= 3 && !findButton(m, "Add rule").disabled);
+    assert.deepEqual(
+      writes(calls).map((call) => call.method),
+      ["POST"],
+    );
+    assert.equal(m.container.querySelector("input").value, exclusion.pattern);
+    assert.ok(text(m).includes(exclusion.pattern) && !findButton(m, "Save"));
+  } finally {
+    await m.unmount();
+  }
+});
+
+const secondID = "33333333-3333-4333-8444-555555555555";
+const ruleCards = [
+  {
+    key: "denylist",
+    Card: VaultDenylistCard,
+    first: exclusion,
+    other: { ...exclusion, id: secondID, pattern: "second.invalid", normalized: "second.invalid" },
+    add: "Add rule",
+    field: 'input[placeholder="Optional"]',
+  },
+  {
+    key: "origins",
+    Card: VaultOriginsCard,
+    first: originRow,
+    other: { ...originRow, id: secondID, host: "second.invalid", origin: "https://second.invalid" },
+    add: "Add origin",
+    field: 'input[placeholder="user.email"]',
+  },
+];
+
+for (const { key, Card: RuleCard, first, other, add, field } of ruleCards) {
+  const list = (rows = [first]) => json({ live: true, [key]: rows });
+  const draft = (m) => m.container.querySelector(field);
+  const cacheKey = [...queryKeys.authVault("owner"), key];
+  async function edit(m) {
+    await waitFor(() => findButton(m, "Edit"));
+    await press(m, "Edit");
+    await enterText(draft(m), "draft");
+    assert.equal(draft(m).value, "draft");
+  }
+
+  for (const status of [403, 503]) {
+    test(`${key} initial ${status} keeps the editor hidden until a valid response`, async () => {
+      let failed = true;
+      const calls = setupFetch(() => (failed ? json({ error: "unavailable" }, status) : list()));
+      const m = await mount(React.createElement(RuleCard));
+      try {
+        await waitFor(() => findButton(m, "Retry"));
+        assert.ok(!findButton(m, add) && !draft(m));
+        assert.ok(!text(m).includes("No origins configured.") && !text(m).includes("No denylist rules"));
+        failed = false;
+        await press(m, "Retry");
+        await waitFor(() => findButton(m, "Edit"));
+        assert.equal(calls.length, 2);
+      } finally {
+        await m.unmount();
+      }
+    });
+  }
+
+  for (const stage of ["initial", "refresh", "save", "delete"]) {
+    test(`${key} a 401 on ${stage} clears the editor without starting another request`, async () => {
+      const previousUrl = window.location.href;
+      // JSDOM does not navigate. Stay at the login path while clearSession runs.
+      dom.reconfigure({ url: "http://localhost/login" });
+      let blocked = stage === "initial";
+      const calls = setupFetch(() => (blocked ? json({ error: "unauthorized" }, 401) : list()));
+      const m = await mount(React.createElement(RuleCard));
+      try {
+        if (!blocked) {
+          await edit(m);
+          blocked = true;
+          if (stage === "refresh") {
+            await act(async () => {
+              await m.client.invalidateQueries({ queryKey: cacheKey });
+            });
+          } else {
+            await press(m, stage === "save" ? "Save" : "Delete");
+          }
+        }
+        await waitFor(() => findButton(m, "Retry"));
+        await flush();
+        assert.equal(m.client.getQueryData(cacheKey), undefined);
+        assert.ok(!draft(m) && !findButton(m, "Delete") && !text(m).includes("sample.invalid"));
+        const expected = { initial: ["GET"], refresh: ["GET", "GET"], save: ["GET", "PUT"], delete: ["GET", "DELETE"] };
+        assert.deepEqual(
+          calls.map((call) => call.method),
+          expected[stage],
+        );
+      } finally {
+        await m.unmount();
+        dom.reconfigure({ url: previousUrl });
+      }
+    });
+  }
+
+  test(`${key} denied write cancels a pending refresh and ignores late data`, async () => {
+    const gate = deferred();
+    let reads = 0;
+    const calls = setupFetch(({ method }) => {
+      if (method !== "GET") return json({ error: "ACCESS_DENIED" }, 403);
+      return ++reads === 1 ? list() : gate.promise;
+    });
+    const m = await mount(React.createElement(RuleCard));
+    try {
+      await edit(m);
+      await act(async () => {
+        void m.client.invalidateQueries({ queryKey: cacheKey });
+      });
+      await waitFor(() => reads === 2);
+      await press(m, "Save");
+      await waitFor(() => findButton(m, "Retry"));
+      assert.ok(calls[1].init.signal.aborted);
+      await act(async () => gate.resolve(list()));
+      await flush();
+      assert.equal(m.client.getQueryData(cacheKey), undefined);
+      assert.ok(!draft(m) && !findButton(m, "Edit"));
+    } finally {
+      await m.unmount();
+    }
+  });
+
+  test(`${key} clearing a 412 draft cannot re-enable the rejected revision after a failed refresh`, async () => {
+    let reads = 0;
+    const calls = setupFetch(({ method }) => {
+      if (method !== "GET") return json({ error: "STATE_CONFLICT" }, 412);
+      return ++reads === 1 ? list() : json({ error: "TEMPORARY" }, 503);
+    });
+    const m = await mount(React.createElement(RuleCard));
+    try {
+      await edit(m);
+      await press(m, "Save");
+      await waitFor(() => findButton(m, "Retry"));
+      assert.ok(findButton(m, "Save")?.disabled);
+      assert.equal(draft(m).value, "draft");
+      await press(m, "Clear");
+      assert.ok(findButton(m, "Edit")?.disabled && findButton(m, "Delete")?.disabled);
+      assert.equal(writes(calls).length, 1);
+    } finally {
+      await m.unmount();
+    }
+  });
+
+  for (const refreshFails of [false, true]) {
+    test(`${key} PUT 409 keeps the edit draft${refreshFails ? " through refresh 503 and retry" : ""}`, async () => {
+      let reads = 0;
+      const calls = setupFetch(({ method }) => {
+        if (method !== "GET") return json({ error: "STATE_CONFLICT" }, 409);
+        if (++reads === 2 && refreshFails) return json({ error: "TEMPORARY" }, 503);
+        return list();
+      });
+      const m = await mount(React.createElement(RuleCard));
+      try {
+        await edit(m);
+        await press(m, "Save");
+        await waitFor(() => reads === 2);
+        if (refreshFails) {
+          await waitFor(() => findButton(m, "Retry"));
+          assert.equal(draft(m).value, "draft");
+          assert.ok(text(m).includes("may be out of date"));
+          await press(m, "Retry");
+          await waitFor(() => reads === 3 && !findButton(m, "Retry"));
+        }
+        assert.deepEqual(
+          writes(calls).map((call) => call.method),
+          ["PUT"],
+        );
+        assert.ok(findButton(m, "Save") && !findButton(m, add));
+        assert.equal(draft(m).value, "draft");
+        assert.ok(text(m).includes("sample.invalid"));
+      } finally {
+        await m.unmount();
+      }
+    });
+  }
+
+  for (const deleted of [false, true]) {
+    test(`${key} PUT 412 preserves the draft when the row was ${deleted ? "removed" : "updated"}`, async () => {
+      let reads = 0;
+      const calls = setupFetch(({ method }) => {
+        if (method !== "GET") return json({ error: "STATE_CONFLICT" }, 412);
+        if (++reads === 1) return list();
+        return list(deleted ? [] : [{ ...first, revision: 2 }]);
+      });
+      const m = await mount(React.createElement(RuleCard));
+      try {
+        await edit(m);
+        await press(m, "Save");
+        await waitFor(() => reads === 2 && m.container.querySelector("[role=alert]"), "version conflict");
+        assert.equal(draft(m).value, "draft");
+        assert.ok(findButton(m, "Save")?.disabled && !findButton(m, add));
+        await act(async () => click(findButton(m, "Save")));
+        assert.deepEqual(
+          writes(calls).map((call) => call.method),
+          ["PUT"],
+        );
+        if (deleted) {
+          assert.ok(text(m).includes("rule was removed"));
+          await press(m, "Clear");
+          assert.ok(findButton(m, add));
+        } else {
+          assert.ok(text(m).includes("older version"));
+          await press(m, "Discard draft and load latest version");
+          assert.notEqual(draft(m).value, "draft");
+          await press(m, "Save");
+          assert.deepEqual(
+            writes(calls).map((c) => [c.method, new Headers(c.init.headers).get("If-Match")]),
+            [
+              ["PUT", "1"],
+              ["PUT", "2"],
+            ],
+          );
+        }
+      } finally {
+        await m.unmount();
+      }
+    });
+  }
+
+  test(`${key} deleting another row preserves the edit draft, deleting the current one clears it`, async () => {
+    let rows = [first, other];
+    const calls = setupFetch(({ method, url }) => {
+      if (method === "GET") return list(rows);
+      rows = rows.filter((row) => !url.endsWith(row.id));
+      return json({ ok: true });
+    });
+    const m = await mount(React.createElement(RuleCard));
+    try {
+      await edit(m);
+      await press(m, "Delete", 1);
+      await waitFor(() => !text(m).includes("second.invalid"));
+      assert.ok(findButton(m, "Save"));
+      assert.equal(draft(m).value, "draft");
+      await press(m, "Delete");
+      await waitFor(() => findButton(m, add));
+      assert.equal(draft(m).value, "");
+      assert.deepEqual(
+        writes(calls).map((c) => [c.method, c.url.split("/").at(-1)]),
+        [
+          ["DELETE", other.id],
+          ["DELETE", first.id],
+        ],
+      );
+    } finally {
+      await m.unmount();
+    }
+  });
+
+  test(`${key} a slow save disables controls and cannot clear subsequent input`, async () => {
+    const gate = deferred();
+    const calls = setupFetch(({ method }) => (method === "GET" ? list() : gate.promise));
+    const m = await mount(React.createElement(RuleCard));
+    try {
+      await edit(m);
+      await press(m, "Save");
+      await waitFor(() => writes(calls).length === 1);
+      for (const el of m.container.querySelectorAll('input,select,[role="switch"]')) {
+        assert.ok(el.disabled, el.outerHTML.slice(0, 100));
+      }
+      await enterText(draft(m), "later");
+      await act(async () => gate.resolve(json({ ok: true })));
+      await waitFor(() => calls.length >= 3 && !draft(m).disabled);
+      assert.equal(draft(m).value, "later");
+      assert.ok(findButton(m, "Save"));
+    } finally {
+      await m.unmount();
+    }
+  });
+
+  for (const operation of ["refresh", "Save", "Delete"]) {
+    test(`${key} drops only its own data after a denied ${operation} until manual retry`, async () => {
+      let denied = false;
+      const calls = setupFetch(() => (denied ? json({ error: "ACCESS_DENIED" }, 403) : list()));
+      const m = await mount(React.createElement(RuleCard));
+      const neighbor = [...queryKeys.authVault("owner"), "unrelated"];
+      try {
+        m.client.setQueryData(neighbor, 123);
+        await edit(m);
+        denied = true;
+        if (operation === "refresh") {
+          await act(async () => {
+            await m.client.invalidateQueries({ queryKey: cacheKey });
+          });
+        } else {
+          await press(m, operation);
+        }
+        await waitFor(() => findButton(m, "Retry"), "permission rejection");
+        assert.equal(m.client.getQueryData(cacheKey), undefined);
+        assert.equal(m.client.getQueryData(neighbor), 123);
+        assert.ok(!draft(m) && !findButton(m, "Edit") && !findButton(m, "Delete"));
+        assert.ok(!text(m).includes("sample.invalid"));
+        denied = false;
+        const before = calls.length;
+        await act(async () => {
+          await m.client.invalidateQueries({ queryKey: cacheKey });
+        });
+        assert.equal(calls.length, before);
+        await press(m, "Retry");
+        await waitFor(() => findButton(m, add));
+        assert.equal(draft(m).value, "");
+        if (key === "origins") {
+          assert.deepEqual(
+            [...m.container.querySelectorAll('input[inputmode="numeric"]')].map((el) => el.value),
+            ["200", "300"],
+          );
+        }
+      } finally {
+        await m.unmount();
+      }
+    });
+  }
+
+  test(`${key} switching accounts aborts writes and ignores late responses`, async () => {
+    const gate = deferred();
+    const calls = setupFetch(({ method }) => (method === "GET" ? list() : gate.promise));
+    const m = await mount(React.createElement(RuleCard));
+    try {
+      await edit(m);
+      await press(m, "Save");
+      await act(async () => {
+        localStorage.setItem("artex_token", "different-fixture");
+        window.dispatchEvent(
+          key === "origins" ? new Event(AUTH_CHANGE_EVENT_NAME) : new StorageEvent("storage", { key: "artex_token" }),
+        );
+      });
+      await waitFor(() => findButton(m, add));
+      assert.ok(writes(calls)[0].init.signal?.aborted);
+      await enterText(draft(m), "new-draft");
+      await act(async () => gate.resolve(json({ error: "ACCESS_DENIED" }, 403)));
+      await flush();
+      assert.equal(draft(m).value, "new-draft");
+      assert.ok(!findButton(m, "Retry"));
+    } finally {
+      await m.unmount();
+    }
+  });
+}
+
+test("only a valid origins array displays a list or empty state", async () => {
+  for (const payload of [
+    { live: false, origins: [] },
+    { live: true },
+    { live: true, origins: null },
+    { live: true, origins: {} },
+    { live: true, origins: [null] },
+    ...[
+      { id: " " },
+      { origin: "" },
+      { host: "" },
+      { auto_verify: "false" },
+      { host_only: 1 },
+      { auth_headers: null },
+      { ignore_cookies: 3 },
+      { verify_url: false },
+      { verify_method: null },
+      { verify_body_path: [] },
+      { verify_expected: 7 },
+      { verify_status: 600 },
+      { verify_status: 200.5 },
+      { verify_ttl_seconds: 0 },
+      { verify_ttl_seconds: 3601 },
+      { revision: 0 },
+      { revision: 1.5 },
+    ].map((patch) => ({ live: true, origins: [originRow, { ...originRow, ...patch }] })),
+    { live: true, origins: [] },
+  ]) {
+    setupFetch(() => json(payload));
+    const m = await mount(React.createElement(VaultOriginsCard));
+    try {
+      const empty = () => text(m).includes("No origins configured.");
+      await waitFor(() => empty() || m.container.querySelector("[role=alert]"));
+      const valid = payload.live && Array.isArray(payload.origins) && payload.origins.length === 0;
+      assert.equal(empty(), valid);
+      assert.equal(!!m.container.querySelector("input"), valid);
+    } finally {
+      await m.unmount();
+    }
+  }
+});
+
+test("live denylist mode shows capture denylist without requiring an allowlist", async () => {
+  setupFetch(({ url }) => {
+    if (url === "/api/auth-vault/status") {
+      return json({
+        configured: true,
+        enabled: true,
+        ready: true,
+        live: true,
+        strict: false,
+        protected: false,
+        can_manage_origins: true,
+        can_manage_denylist: true,
+        capture_policy: "denylist",
+      });
+    }
+    if (url.endsWith("/denylist")) return json({ live: true, denylist: [] });
+    if (url.endsWith("/pending")) return json({ pending: [], total: 0 });
+    if (url.endsWith("/entries")) return json({ live: true, synthetic: false, entries: [] });
+    throw new Error(`unexpected request: ${url}`);
+  });
+  const m = await mount(React.createElement(SessionVaultPage));
+  try {
+    await waitFor(
+      () => text(m).includes("All proxied traffic credentials are captured by default."),
+      "denylist policy",
+    );
+    assert.ok(!text(m).includes("Allowed origins"));
+  } finally {
+    await m.unmount();
+  }
+});
+
+test("strict mode explains the approval requirement even with no exclusions", async () => {
+  setupFetch(({ url }) => {
+    if (url === "/api/auth-vault/status") {
+      return json({
+        configured: true,
+        enabled: true,
+        ready: true,
+        live: true,
+        strict: true,
+        protected: false,
+        can_manage_origins: true,
+        can_manage_denylist: true,
+        capture_policy: "allowlist",
+      });
+    }
+    if (url.endsWith("/denylist")) return json({ live: true, denylist: [] });
+    if (url.endsWith("/pending")) return json({ pending: [], total: 0 });
+    if (url.endsWith("/origins")) return json({ live: true, origins: [] });
+    if (url.endsWith("/entries")) return json({ live: true, synthetic: false, entries: [] });
+    throw new Error("unexpected request");
+  });
+  const m = await mount(React.createElement(SessionVaultPage));
+  try {
+    await waitFor(() => text(m).includes("No denylist rules"), "strict policy");
+    assert.ok(text(m).includes("Only approved sources are eligible."));
+    assert.ok(text(m).includes("Allowed origins"));
+    assert.ok(!text(m).includes("All proxied traffic credentials are captured by default."));
+  } finally {
+    await m.unmount();
+  }
+});
 
 const syntheticBinding = {
   id: "11111111-2222-4333-8444-555555555555",

@@ -214,6 +214,8 @@ type VaultIngestInput struct {
 	Mode                  string // "" defaults to reusable; task_only requires SourceTaskID
 	SourceTaskID          int64
 	SourceRef             string
+	ActorRef              string
+	AutoActivate          bool
 	Payload               av.CredentialPayload
 	ExtractedAt           time.Time
 	SupersedesFingerprint string
@@ -353,19 +355,33 @@ func (d *DB) IngestVaultCredential(ctx context.Context, tx *sql.Tx, in VaultInge
 		if err != nil {
 			return out, err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO auth_vault_versions(id,entry_id,version,state,sealed_ref,credential_expires_at,retain_until)
- VALUES($1,$2,$3,'pending',$4,$5,$5)`, versionID, rotateEntry, next, sealed, expires); err != nil {
+		state := "pending"
+		var verifiedAt, dueAt any
+		var reuseApproved any
+		actorRef := ""
+		if in.AutoActivate {
+			state = "verified"
+			verifiedAt = at
+			dueAt = expires
+			actorRef = in.ActorRef
+			if rotateMode == "reusable" {
+				reuseApproved = next
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO auth_vault_versions(id,entry_id,version,state,sealed_ref,verified_at,verification_due_at,credential_expires_at,retain_until)
+ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$8)`, versionID, rotateEntry, next, state, sealed, verifiedAt, dueAt, expires); err != nil {
 			return out, err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE auth_vault_entries SET current_version=$2,fingerprint=$3,identity_key=$4,
-   auth_kind=$5,source_ref=CASE WHEN $6<>'' THEN $6 ELSE source_ref END,extracted_at=$7,last_seen_at=$7,actor_ref='' WHERE id=$1`,
-			rotateEntry, next, fingerprint, identityKey, in.AuthKind, in.SourceRef, at); err != nil {
+   auth_kind=$5,source_ref=CASE WHEN $6<>'' THEN $6 ELSE source_ref END,extracted_at=$7,last_seen_at=$7,actor_ref=$8,
+   reuse_approved_version=$9 WHERE id=$1`,
+			rotateEntry, next, fingerprint, identityKey, in.AuthKind, in.SourceRef, at, actorRef, reuseApproved); err != nil {
 			return out, err
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO auth_session_events(entry_id,action,reason) VALUES($1,'rotate','MATERIAL_ROTATED')`, rotateEntry); err != nil {
 			return out, err
 		}
-		return VaultIngestResult{EntryID: rotateEntry, Version: next, State: "pending", Action: "rotated", ExpiresAt: expires}, nil
+		return VaultIngestResult{EntryID: rotateEntry, Version: next, State: state, Action: "rotated", ExpiresAt: expires}, nil
 	}
 
 	// New entry.
@@ -383,21 +399,34 @@ func (d *DB) IngestVaultCredential(ctx context.Context, tx *sql.Tx, in VaultInge
 	if err != nil {
 		return out, err
 	}
+	state := "pending"
+	var verifiedAt, dueAt any
+	var reuseApproved any
+	actorRef := ""
+	if in.AutoActivate {
+		state = "verified"
+		verifiedAt = at
+		dueAt = expires
+		actorRef = in.ActorRef
+		if mode == "reusable" {
+			reuseApproved = int64(1)
+		}
+	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO auth_vault_entries(id,owner_user_id,source_task_id,custody_mode,source_kind,
-   origin,host,auth_kind,actor_ref,source_ref,identity_key,fingerprint,extracted_at,last_seen_at)
- VALUES($1,$2,$3,$4,'proxy',$5,$6,$7,'',$8,$9,$10,$11,$11)`,
-		entryID, in.Owner, sourceTask, mode, in.Origin, in.Host, in.AuthKind, in.SourceRef, identityKey, fingerprint, at); err != nil {
+   origin,host,auth_kind,actor_ref,source_ref,identity_key,fingerprint,extracted_at,last_seen_at,reuse_approved_version)
+ VALUES($1,$2,$3,$4,'proxy',$5,$6,$7,$8,$9,$10,$11,$12,$12,$13)`,
+		entryID, in.Owner, sourceTask, mode, in.Origin, in.Host, in.AuthKind, actorRef, in.SourceRef, identityKey, fingerprint, at, reuseApproved); err != nil {
 		return out, err
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO auth_vault_versions(id,entry_id,version,state,sealed_ref,credential_expires_at,retain_until)
- VALUES($1,$2,1,'pending',$3,$4,$4)`, versionID, entryID, sealed, expires); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO auth_vault_versions(id,entry_id,version,state,sealed_ref,verified_at,verification_due_at,credential_expires_at,retain_until)
+ VALUES($1,$2,1,$3,$4,$5,$6,$7,$7)`, versionID, entryID, state, sealed, verifiedAt, dueAt, expires); err != nil {
 		return out, err
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO auth_session_events(entry_id,task_id,action,reason)
  VALUES($1,NULLIF($2::bigint,0),'extract','OK')`, entryID, in.SourceTaskID); err != nil {
 		return out, err
 	}
-	return VaultIngestResult{EntryID: entryID, Version: 1, State: "pending", Action: "created", ExpiresAt: expires}, nil
+	return VaultIngestResult{EntryID: entryID, Version: 1, State: state, Action: "created", ExpiresAt: expires}, nil
 }
 
 // OpenVaultCredential decrypts and authenticates the live credential payload
@@ -680,6 +709,23 @@ func approvedTaskScopeMatch(ctx context.Context, q vaultQueryer, taskID int64, h
 	return false, rows.Err()
 }
 
+// VaultTaskHasApprovedScope reports whether taskID has at least one active
+// operator-approved scope rule (direct domain/IP/CIDR or company egress grant).
+func VaultTaskHasApprovedScope(ctx context.Context, tx *sql.Tx, taskID int64) (bool, error) {
+	if taskID <= 0 {
+		return false, nil
+	}
+	var has bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+ SELECT 1 FROM task_scope ts JOIN tasks t ON t.id=ts.task_id
+ WHERE t.id=$1 AND t.deleted_at IS NULL AND t.archived_at IS NULL
+   AND t.status NOT IN ('done','failed','timeout')
+   AND ts.approved_by_operator=true AND COALESCE(ts.expanded,false)=false
+   AND ts.kind IN ('root_domain','subdomain','domain','ip','cidr','ip_range','company')
+)`, taskID).Scan(&has)
+	return has, err
+}
+
 // VaultTaskHostAllowed reports whether the task has an operator-approved scope
 // (or frozen company grant) covering host. Used for acquisition and managed
 // outbound requests.
@@ -688,6 +734,118 @@ func VaultTaskHostAllowed(ctx context.Context, tx *sql.Tx, taskID int64, host st
 		return false, nil
 	}
 	return approvedTaskScopeMatch(ctx, tx, taskID, host)
+}
+
+// VaultDenylistEntry is one operator-configured capture exclusion rule.
+type VaultDenylistEntry struct {
+	ID         string    `json:"id"`
+	Owner      int64     `json:"-"`
+	Pattern    string    `json:"pattern"`
+	MatchKind  string    `json:"match_kind"`
+	Normalized string    `json:"normalized"`
+	Note       string    `json:"note"`
+	Revision   int64     `json:"revision"`
+	CreatedAt  time.Time `json:"created_at"`
+	UpdatedAt  time.Time `json:"updated_at"`
+}
+
+// VaultDenylistInput carries normalized fields for creating or updating one
+// capture denylist entry.
+type VaultDenylistInput struct {
+	Pattern    string
+	MatchKind  string
+	Normalized string
+	Note       string
+}
+
+const vaultDenylistCols = `id::text,owner_user_id,pattern,match_kind,normalized,note,revision,created_at,updated_at`
+
+func scanVaultDenylist(row vaultScanner) (VaultDenylistEntry, error) {
+	var d VaultDenylistEntry
+	err := row.Scan(&d.ID, &d.Owner, &d.Pattern, &d.MatchKind, &d.Normalized, &d.Note, &d.Revision, &d.CreatedAt, &d.UpdatedAt)
+	return d, err
+}
+
+func ListVaultDenylist(ctx context.Context, tx *sql.Tx, owner int64) ([]VaultDenylistEntry, error) {
+	rows, err := tx.QueryContext(ctx, "SELECT "+vaultDenylistCols+" FROM auth_vault_denylist WHERE owner_user_id=$1 ORDER BY created_at DESC, id DESC", owner)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []VaultDenylistEntry{}
+	for rows.Next() {
+		d, err := scanVaultDenylist(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+func VaultDenylistByID(ctx context.Context, tx *sql.Tx, owner int64, id string, forUpdate bool) (VaultDenylistEntry, error) {
+	q := "SELECT " + vaultDenylistCols + " FROM auth_vault_denylist WHERE id=$1 AND owner_user_id=$2"
+	if forUpdate {
+		q += " FOR UPDATE"
+	}
+	return scanVaultDenylist(tx.QueryRowContext(ctx, q, id, owner))
+}
+
+func CreateVaultDenylist(ctx context.Context, tx *sql.Tx, owner int64, in VaultDenylistInput) (VaultDenylistEntry, error) {
+	return scanVaultDenylist(tx.QueryRowContext(ctx, `INSERT INTO auth_vault_denylist(id,owner_user_id,pattern,match_kind,normalized,note)
+ VALUES($1,$2,$3,$4,$5,$6) RETURNING `+vaultDenylistCols,
+		uuid.NewString(), owner, in.Pattern, in.MatchKind, in.Normalized, in.Note))
+}
+
+func UpdateVaultDenylist(ctx context.Context, tx *sql.Tx, owner int64, id string, revision int64, in VaultDenylistInput) (VaultDenylistEntry, error) {
+	return scanVaultDenylist(tx.QueryRowContext(ctx, `UPDATE auth_vault_denylist SET
+ pattern=$4,match_kind=$5,normalized=$6,note=$7,revision=revision+1,updated_at=now()
+ WHERE id=$1 AND owner_user_id=$2 AND revision=$3 RETURNING `+vaultDenylistCols,
+		id, owner, revision, in.Pattern, in.MatchKind, in.Normalized, in.Note))
+}
+
+func DeleteVaultDenylist(ctx context.Context, tx *sql.Tx, owner int64, id string, revision int64) (bool, error) {
+	res, err := tx.ExecContext(ctx, `DELETE FROM auth_vault_denylist WHERE id=$1 AND owner_user_id=$2 AND revision=$3`, id, owner, revision)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// ListActiveVaultDenylistRules returns all capture denylist rules belonging to
+// enabled vault administrators.
+func ListActiveVaultDenylistRules(ctx context.Context, q vaultQueryer, adminIDs []int64) ([]av.DenylistRule, error) {
+	if len(adminIDs) == 0 {
+		return nil, nil
+	}
+	rows, err := q.QueryContext(ctx, `SELECT d.pattern,d.match_kind,d.normalized
+ FROM auth_vault_denylist d JOIN users u ON u.id=d.owner_user_id
+ WHERE u.disabled_at IS NULL AND d.owner_user_id=ANY($1::bigint[])
+ ORDER BY d.created_at DESC, d.id DESC`, adminIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []av.DenylistRule{}
+	for rows.Next() {
+		var r av.DenylistRule
+		if err := rows.Scan(&r.Pattern, &r.MatchKind, &r.Normalized); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// VaultHostDenied reports whether (origin, host) matches any active capture
+// denylist rule belonging to the enabled vault administrators.
+func VaultHostDenied(ctx context.Context, q vaultQueryer, adminIDs []int64, origin, host string) (bool, error) {
+	rules, err := ListActiveVaultDenylistRules(ctx, q, adminIDs)
+	if err != nil {
+		return false, err
+	}
+	return av.DenylistMatches(rules, origin, host), nil
 }
 
 // VaultExtractionAllowed reports whether proxy traffic for origin/host matches
@@ -1125,6 +1283,62 @@ func InvalidateVaultCredentialByFingerprint(ctx context.Context, tx *sql.Tx, own
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO auth_session_events(entry_id,action,reason)
  VALUES($1,'invalidate',$2)`, t.entry, reason); err != nil {
+			return changed, err
+		}
+		changed = append(changed, t.entry)
+	}
+	return changed, nil
+}
+
+// StaleVaultCredentialByFingerprint marks active verified live entries matching
+// the observed credential as stale (e.g. after proxy traffic sees 401 or a
+// login redirect) so active task bindings/leases stop using them immediately
+// while preserving the sealed material for re-verification or rotation.
+func StaleVaultCredentialByFingerprint(ctx context.Context, tx *sql.Tx, owner int64, origin, fingerprint, reason string) ([]string, error) {
+	if owner <= 0 || origin == "" || fingerprint == "" {
+		return nil, nil
+	}
+	if reason == "" {
+		reason = "AUTHENTICATION_REQUIRED"
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT e.id::text,v.version,v.epoch
+ FROM auth_vault_entries e JOIN auth_vault_versions v ON v.entry_id=e.id AND v.version=e.current_version
+ WHERE e.owner_user_id=$1 AND e.origin=$2 AND e.fingerprint=$3
+   AND e.source_kind IN ('proxy','manual') AND v.revoked_at IS NULL AND v.state='verified'
+ FOR UPDATE OF e,v`, owner, origin, fingerprint)
+	if err != nil {
+		return nil, err
+	}
+	type target struct {
+		entry          string
+		version, epoch int64
+	}
+	var targets []target
+	for rows.Next() {
+		var t target
+		if err := rows.Scan(&t.entry, &t.version, &t.epoch); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		targets = append(targets, t)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	var changed []string
+	for _, t := range targets {
+		res, err := tx.ExecContext(ctx, `UPDATE auth_vault_versions SET state='stale',verification_due_at=NULL,epoch=epoch+1
+ WHERE entry_id=$1 AND version=$2 AND epoch=$3 AND revoked_at IS NULL AND state='verified'`, t.entry, t.version, t.epoch)
+		if err != nil {
+			return changed, err
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO auth_session_events(entry_id,action,reason)
+ VALUES($1,'stale',$2)`, t.entry, reason); err != nil {
 			return changed, err
 		}
 		changed = append(changed, t.entry)

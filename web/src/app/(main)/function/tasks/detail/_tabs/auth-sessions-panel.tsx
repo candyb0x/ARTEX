@@ -1,6 +1,16 @@
 "use client";
 
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  Fragment,
+  type ReactNode,
+  type RefObject,
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 
 import { type QueryClient, useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { HistoryIcon, LinkIcon, PlusIcon, RefreshCwIcon } from "lucide-react";
@@ -29,6 +39,7 @@ import { AUTH_CHANGE_EVENT_NAME, auth } from "@/lib/auth";
 import {
   type Custody,
   decideVaultAcquisition,
+  deleteVaultDenylist,
   deleteVaultOrigin,
   isLiveEntry,
   isVaultAuthRejection,
@@ -36,6 +47,7 @@ import {
   notifyVaultPendingInvalidated,
   type Observation,
   type SimulationCase,
+  saveVaultDenylist,
   saveVaultOrigin,
   simulationCases,
   type TaskVault,
@@ -45,6 +57,8 @@ import {
   VAULT_PENDING_INVALIDATE_EVENT,
   type VaultAcquisition,
   type VaultAction,
+  type VaultDenylistEntry,
+  type VaultDenylistInput,
   type VaultEntry,
   type VaultOrigin,
   type VaultOriginInput,
@@ -52,6 +66,7 @@ import {
   vaultAcquisitions,
   vaultDeadline,
   vaultDecisionNotice,
+  vaultDenylist,
   vaultEditFields,
   vaultEntries,
   vaultEvents,
@@ -638,14 +653,20 @@ export function AuthSessionsPanel({ taskId, vault }: { taskId: string; vault: Ta
 export function OwnerVaultPanel({
   ended,
   live = false,
-  canManageOrigins = true,
+  strict = false,
+  canManageOrigins = false,
+  canManageDenylist = false,
+  capturePolicy,
   proxyAddr,
   onRefresh,
   refreshLabel,
 }: {
   ended: boolean;
   live?: boolean;
+  strict?: boolean;
   canManageOrigins?: boolean;
+  canManageDenylist?: boolean;
+  capturePolicy?: string;
   proxyAddr?: string;
   onRefresh?: () => Promise<void> | void;
   refreshLabel?: string;
@@ -658,10 +679,15 @@ export function OwnerVaultPanel({
     }
     void refresh();
   };
+  const effectivePolicy = strict ? "allowlist" : (capturePolicy ?? "denylist");
+  const allowlistMode = effectivePolicy === "allowlist";
+  const canManageCapture = allowlistMode ? canManageOrigins : canManageDenylist;
   return (
     <div className="grid min-w-0 gap-4">
-      {live && !ended && canManageOrigins && proxyAddr && <VaultProxySetupCard proxyAddr={proxyAddr} />}
-      {live && !ended && canManageOrigins && <PendingVaultAcquisitionsCard />}
+      {live && !ended && canManageCapture && proxyAddr && (
+        <VaultProxySetupCard proxyAddr={proxyAddr} allowlist={allowlistMode} />
+      )}
+      {live && !ended && canManageCapture && <PendingVaultAcquisitionsCard />}
       <Card>
         <CardHeader>
           <CardTitle>{ended ? t("Ended sessions in the last 30 days") : t("Current sessions")}</CardTitle>
@@ -692,7 +718,8 @@ export function OwnerVaultPanel({
           <DecisionDialog action={decision} close={() => setDecision(null)} accept={submit} busy={busy} />
         )}
       </Card>
-      {live && !ended && canManageOrigins && <VaultOriginsCard />}
+      {live && !ended && canManageDenylist && <VaultDenylistCard policy={effectivePolicy} />}
+      {live && !ended && allowlistMode && canManageOrigins && <VaultOriginsCard />}
     </div>
   );
 }
@@ -1189,7 +1216,7 @@ export function LiveTaskControls({ taskId, vault, busy }: { taskId: string; vaul
     },
   });
   const submitPolicy = (enabled: boolean) => {
-    if (policyGuard.current || policy.isPending) return;
+    if (vault.can_manage_task_policy !== true || policyGuard.current || policy.isPending) return;
     policyGuard.current = true;
     policy.mutate(enabled);
   };
@@ -1209,7 +1236,7 @@ export function LiveTaskControls({ taskId, vault, busy }: { taskId: string; vaul
           <Switch
             aria-label={t("Auto-bind vault sessions")}
             checked={auto}
-            disabled={busy || policy.isPending}
+            disabled={busy || policy.isPending || vault.can_manage_task_policy !== true}
             onCheckedChange={submitPolicy}
           />
           <span>{t("Auto-bind vault sessions")}</span>
@@ -1278,7 +1305,240 @@ export function LiveTaskControls({ taskId, vault, busy }: { taskId: string; vaul
   );
 }
 
-const emptyOrigin: VaultOriginInput = {
+const originsKey = [...queryKeys.authVault("owner"), "origins"] as const;
+const denylistKey = [...queryKeys.authVault("owner"), "denylist"] as const;
+
+type RuleAccess = {
+  pending: RefObject<AbortController | null>;
+  reject: (error: unknown) => void;
+  refresh: () => void;
+};
+
+// The query keeps its latest valid data through a failed refetch. Only an
+// identity change or an authorization failure should discard the editor.
+function VaultRuleList<Data>({
+  queryKey,
+  load,
+  children,
+}: {
+  queryKey: readonly string[];
+  load: (signal: AbortSignal) => Promise<Data>;
+  children: (data: Data, access: RuleAccess, generation: number) => ReactNode;
+}) {
+  const client = useQueryClient();
+  const [blocked, setBlocked] = useState<unknown>(null);
+  const [generation, setGeneration] = useState(0);
+  const pending = useRef<AbortController | null>(null);
+  const query = useQuery({
+    queryKey,
+    queryFn: ({ signal }) => abortable(signal, load(signal)),
+    enabled: blocked === null,
+    ...poll,
+  });
+
+  const discard = useCallback(() => {
+    pending.current?.abort();
+    pending.current = null;
+    void client.cancelQueries({ queryKey, exact: true }, { revert: false });
+    clearVaultQueryData(client, queryKey);
+    setGeneration((n) => n + 1);
+  }, [client, queryKey]);
+
+  const reject = useCallback(
+    (error: unknown) => {
+      discard();
+      setBlocked(error);
+    },
+    [discard],
+  );
+
+  const denied = isVaultAuthRejection(query.error) ? query.error : null;
+  useEffect(() => {
+    if (denied && blocked === null) reject(denied);
+  }, [blocked, denied, reject]);
+
+  const reset = useCallback(() => {
+    void client.resetQueries({ queryKey, exact: true });
+    setBlocked(null);
+  }, [client, queryKey]);
+
+  useEffect(() => {
+    const changed = () => {
+      // A 401 also emits the logout event. Do not refetch in a loop.
+      if (!auth.getToken()) {
+        reject(new Error(t("Unauthorized")));
+        return;
+      }
+      discard();
+      reset();
+    };
+    const onStorage = (event: StorageEvent) => {
+      if (!event.key || event.key === "artex_token") changed();
+    };
+    window.addEventListener(AUTH_CHANGE_EVENT_NAME, changed);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      pending.current?.abort();
+      window.removeEventListener(AUTH_CHANGE_EVENT_NAME, changed);
+      window.removeEventListener("storage", onStorage);
+    };
+  }, [discard, reject, reset]);
+
+  const refresh = () => void query.refetch();
+  const error = blocked ?? denied;
+  if (error) return <VaultError error={error} retry={reset} />;
+  if (query.data === undefined) {
+    if (query.isError) return <VaultError error={query.error} retry={refresh} />;
+    return <Skeleton className="h-10 w-full" />;
+  }
+  return (
+    <>
+      {query.isError && (
+        <div className="grid gap-1">
+          <VaultError error={query.error} retry={refresh} />
+          <p className="text-muted-foreground text-xs">{t("The list may be out of date. Your draft is preserved.")}</p>
+        </div>
+      )}
+      <Fragment key={generation}>{children(query.data, { pending, reject, refresh }, generation)}</Fragment>
+    </>
+  );
+}
+
+type VersionedRule = { id: string; revision: number };
+
+function useRuleEditor<Row extends VersionedRule, Form extends object>({
+  rows,
+  access,
+  empty,
+  toForm,
+  initialEditing = null,
+  saveRule,
+  deleteRule,
+  requireAck = false,
+}: {
+  rows: Row[];
+  access: RuleAccess;
+  empty: Form;
+  toForm: (row: Row) => Form;
+  initialEditing?: Row | null;
+  saveRule: (input: Form, existing: Row | undefined, signal: AbortSignal) => Promise<unknown>;
+  deleteRule: (row: Row, signal: AbortSignal) => Promise<unknown>;
+  requireAck?: boolean;
+}) {
+  const client = useQueryClient();
+  const [form, setForm] = useState(() => (initialEditing ? toForm(initialEditing) : empty));
+  const [editing, setEditing] = useState(initialEditing);
+  const [busy, setBusy] = useState(false);
+  const [rejectedRevisions, setRejectedRevisions] = useState(() => new Map<string, number>());
+  const draftVersionRef = useRef(0);
+  const patch = (fields: Partial<Form>) => {
+    draftVersionRef.current++;
+    setForm((current) => ({ ...current, ...fields }));
+  };
+  const edit = (row: Row | null) => {
+    draftVersionRef.current++;
+    setEditing(row);
+    setForm(row ? toForm(row) : empty);
+  };
+  const clear = () => edit(null);
+
+  // Polling may report a change or deletion before the next write. Keep the
+  // draft pinned to its original revision until the user chooses to reload.
+  const latest = editing && rows.find((row) => row.id === editing.id);
+  // A rejected revision remains unusable even after Clear if the refetch fails.
+  const rejected = (row: Row) => (rejectedRevisions.get(row.id) ?? 0) >= row.revision;
+  const stale = !!editing && (rejected(editing) || latest?.revision !== editing.revision);
+  const rowDisabled = (row: Row) => busy || rejected(row) || (stale && row.id === editing?.id);
+
+  async function write(target: Row | null, send: (signal: AbortSignal) => Promise<unknown>, onSuccess: () => void) {
+    if (access.pending.current) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    access.pending.current = controller;
+    setBusy(true);
+    try {
+      const result = await abortable(signal, send(signal));
+      if (signal.aborted) return;
+      if (requireAck && (!result || typeof result !== "object" || !("ok" in result) || result.ok !== true)) {
+        toast.error(t("Could not update the session vault. Check the latest status."));
+        return;
+      }
+      onSuccess();
+      toast.success(t("Saved"));
+      void refreshQueries(client, { queryKey: ["authVault"] });
+    } catch (error) {
+      if (signal.aborted) return;
+      if (isVaultAuthRejection(error)) {
+        access.reject(error);
+        return;
+      }
+      toast.error(vaultErrorMessage(error));
+      if (isVaultConflictError(error)) {
+        if (error instanceof ApiError && error.status === 412 && target) {
+          setRejectedRevisions((previous) => new Map(previous).set(target.id, target.revision));
+        }
+        access.refresh();
+      }
+    } finally {
+      if (access.pending.current === controller) {
+        access.pending.current = null;
+        setBusy(false);
+      }
+    }
+  }
+
+  const save = () => {
+    if (stale) return;
+    const submittedVersion = draftVersionRef.current;
+    void write(
+      editing,
+      (signal) => saveRule(form, editing ?? undefined, signal),
+      () => {
+        if (draftVersionRef.current === submittedVersion) clear();
+      },
+    );
+  };
+  const remove = (deletedEntry: Row) => {
+    if (rowDisabled(deletedEntry)) return;
+    void write(
+      deletedEntry,
+      (signal) => deleteRule(deletedEntry, signal),
+      () => {
+        if (editing?.id === deletedEntry.id) clear();
+        if (rejectedRevisions.has(deletedEntry.id)) {
+          setRejectedRevisions((previous) => {
+            const next = new Map(previous);
+            next.delete(deletedEntry.id);
+            return next;
+          });
+        }
+      },
+    );
+  };
+
+  const conflict = stale && editing && (
+    <div role="alert" className="flex flex-wrap items-center gap-2 text-destructive text-sm">
+      {latest
+        ? t("The rule changed on the server. Your draft is based on an older version.")
+        : t("This rule was removed. Your draft is still available.")}
+      {latest && latest.revision > editing.revision ? (
+        <Button size="sm" variant="outline" disabled={busy} onClick={() => edit(latest)}>
+          {t("Discard draft and load latest version")}
+        </Button>
+      ) : (
+        <Button size="sm" variant="outline" disabled={busy} onClick={access.refresh}>
+          {t("Refresh")}
+        </Button>
+      )}
+    </div>
+  );
+  return { form, editing, busy, stale, conflict, rowDisabled, patch, edit, clear, save, remove };
+}
+
+type OriginDraft = VaultOriginInput & { statusText: string; ttlText: string };
+const emptyOrigin: OriginDraft = {
+  statusText: "200",
+  ttlText: "300",
   origin: "",
   host_only: false,
   auth_headers: "",
@@ -1292,8 +1552,10 @@ const emptyOrigin: VaultOriginInput = {
   auto_verify: false,
 };
 
-function originToInput(o: VaultOrigin): VaultOriginInput {
+function originToInput(o: VaultOrigin): OriginDraft {
   return {
+    statusText: String(o.verify_status),
+    ttlText: String(o.verify_ttl_seconds),
     origin: o.origin,
     host_only: o.host_only,
     auth_headers: o.auth_headers,
@@ -1309,46 +1571,6 @@ function originToInput(o: VaultOrigin): VaultOriginInput {
 }
 
 export function VaultOriginsCard({ initialEditing = null }: { initialEditing?: VaultOrigin | null } = {}) {
-  const client = useQueryClient();
-  const query = useQuery({
-    queryKey: [...queryKeys.authVault("owner"), "origins"],
-    queryFn: ({ signal }) => vaultOrigins(signal),
-    ...poll,
-  });
-  const [form, setForm] = useState<VaultOriginInput>(() =>
-    initialEditing ? originToInput(initialEditing) : emptyOrigin,
-  );
-  const [editing, setEditing] = useState<VaultOrigin | null>(initialEditing);
-  const [statusText, setStatusText] = useState(() => (initialEditing ? String(initialEditing.verify_status) : "200"));
-  const [ttlText, setTtlText] = useState(() => (initialEditing ? String(initialEditing.verify_ttl_seconds) : "300"));
-  const patch = (p: Partial<VaultOriginInput>) => setForm((f) => ({ ...f, ...p }));
-  const save = useMutation({
-    mutationFn: () => saveVaultOrigin(form, editing ?? undefined),
-    onSuccess: () => {
-      setEditing(null);
-      setForm(emptyOrigin);
-      setStatusText("200");
-      setTtlText("300");
-      toast.success(t("Saved"));
-      void refreshQueries(client, { queryKey: ["authVault"] });
-    },
-    onError: (error) => toast.error(vaultErrorMessage(error)),
-  });
-  const remove = useMutation({
-    mutationFn: (o: VaultOrigin) => deleteVaultOrigin(o),
-    onSuccess: () => {
-      toast.success(t("Saved"));
-      void refreshQueries(client, { queryKey: ["authVault"] });
-    },
-    onError: (error) => toast.error(vaultErrorMessage(error)),
-  });
-  const origins = query.data?.origins ?? [];
-  const edit = (o: VaultOrigin) => {
-    setEditing(o);
-    setStatusText(String(o.verify_status));
-    setTtlText(String(o.verify_ttl_seconds));
-    setForm(originToInput(o));
-  };
   return (
     <Card>
       <CardHeader>
@@ -1360,161 +1582,334 @@ export function VaultOriginsCard({ initialEditing = null }: { initialEditing?: V
         </CardDescription>
       </CardHeader>
       <CardContent className="grid gap-3">
-        {query.isError && <VaultError retry={() => void query.refetch()} />}
-        {query.isPending && <Skeleton className="h-10 w-full" />}
-        {query.isSuccess && origins.length === 0 && (
-          <p className="text-muted-foreground text-xs">{t("No origins configured.")}</p>
-        )}
-        {origins.map((o: VaultOrigin) => (
-          <div key={o.id} className="flex flex-wrap items-center gap-2 border-t pt-2 text-xs">
-            <code className="text-foreground">{o.origin}</code>
-            {o.host_only && <Badge variant="outline">{t("Host only")}</Badge>}
-            {o.auto_verify && <Badge variant="secondary">{t("Auto verify")}</Badge>}
-            {o.verify_url && (
-              <span className="break-all text-muted-foreground">
-                {o.verify_method} {o.verify_url} → {o.verify_status}
-              </span>
-            )}
-            <div className="ml-auto flex gap-1">
-              <Button size="sm" variant="ghost" onClick={() => edit(o)}>
-                {t("Edit")}
-              </Button>
-              <Button size="sm" variant="ghost" disabled={remove.isPending} onClick={() => remove.mutate(o)}>
-                {t("Delete")}
-              </Button>
-            </div>
-          </div>
-        ))}
-        <div className="grid gap-2 border-t pt-3 sm:grid-cols-2">
-          <div className="grid gap-1 text-xs">
-            {t("Origin or host")}
-            <Input
-              placeholder="https://app.example.test"
-              value={form.origin}
-              disabled={editing !== null}
-              onChange={(e) => patch({ origin: e.target.value })}
+        <VaultRuleList queryKey={originsKey} load={vaultOrigins}>
+          {({ origins }, access, generation) => (
+            <VaultOriginsEditor
+              origins={origins}
+              access={access}
+              initialEditing={generation === 0 ? (origins.find((o) => o.id === initialEditing?.id) ?? null) : null}
             />
-          </div>
-          <div className="flex items-center gap-2 pt-4 text-xs">
-            <Switch
-              aria-label={t("Host only")}
-              checked={form.host_only}
-              onCheckedChange={(v) => patch({ host_only: v })}
-            />
-            <span>{t("Host only")}</span>
-          </div>
-          <div className="grid gap-1 text-xs">
-            {t("Verification URL")}
-            <Input
-              placeholder="https://app.example.test/me"
-              value={form.verify_url}
-              onChange={(e) => patch({ verify_url: e.target.value })}
-            />
-          </div>
-          <div className="grid gap-1 text-xs">
-            {t("Verification method")}
-            <NativeSelect value={form.verify_method} onChange={(e) => patch({ verify_method: e.target.value })}>
-              <NativeSelectOption value="GET">GET</NativeSelectOption>
-            </NativeSelect>
-          </div>
-          <div className="grid gap-1 text-xs">
-            {t("Expected status")}
-            <Input
-              type="text"
-              inputMode="numeric"
-              value={statusText}
-              onChange={(e) => {
-                const v = e.target.value;
-                setStatusText(v);
-                if (/^\d+$/.test(v)) patch({ verify_status: Number(v) });
-              }}
-              onBlur={() => {
-                if (!/^\d+$/.test(statusText)) setStatusText(String(form.verify_status));
-              }}
-            />
-          </div>
-          <div className="grid gap-1 text-xs">
-            {t("Subject JSON path")}
-            <Input
-              placeholder="user.email"
-              value={form.verify_body_path}
-              onChange={(e) => patch({ verify_body_path: e.target.value })}
-            />
-          </div>
-          <div className="grid gap-1 text-xs">
-            {t("Expected subject")}
-            <Input
-              placeholder={t("Optional for multi-account JSON")}
-              value={form.verify_expected}
-              onChange={(e) => patch({ verify_expected: e.target.value })}
-            />
-          </div>
-          <div className="grid gap-1 text-xs">
-            {t("Ignored cookies")}
-            <Input
-              placeholder="_ga, csrf_token"
-              value={form.ignore_cookies}
-              onChange={(e) => patch({ ignore_cookies: e.target.value })}
-            />
-          </div>
-          <div className="grid gap-1 text-xs">
-            {t("Auth headers")}
-            <Input
-              placeholder="X-API-Key"
-              value={form.auth_headers}
-              onChange={(e) => patch({ auth_headers: e.target.value })}
-            />
-          </div>
-          <div className="grid gap-1 text-xs">
-            {t("Verification TTL (seconds)")}
-            <Input
-              type="text"
-              inputMode="numeric"
-              value={ttlText}
-              onChange={(e) => {
-                const v = e.target.value;
-                setTtlText(v);
-                if (/^\d+$/.test(v)) patch({ verify_ttl_seconds: Number(v) });
-              }}
-              onBlur={() => {
-                if (!/^\d+$/.test(ttlText)) setTtlText(String(form.verify_ttl_seconds));
-              }}
-            />
-          </div>
-          <div className="flex items-center gap-2 pt-4 text-xs">
-            <Switch
-              aria-label={t("Auto verify")}
-              checked={form.auto_verify}
-              onCheckedChange={(v) => patch({ auto_verify: v })}
-            />
-            <span>{t("Auto verify")}</span>
-          </div>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <Button size="sm" disabled={save.isPending || !form.origin.trim()} onClick={() => save.mutate()}>
-            {editing ? t("Save") : t("Add origin")}
-          </Button>
-          {editing && (
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={() => {
-                setEditing(null);
-                setForm(emptyOrigin);
-                setStatusText("200");
-                setTtlText("300");
-              }}
-            >
-              {t("Clear")}
-            </Button>
           )}
-        </div>
+        </VaultRuleList>
       </CardContent>
     </Card>
   );
 }
 
-function VaultProxySetupCard({ proxyAddr }: { proxyAddr: string }) {
+function VaultOriginsEditor({
+  origins,
+  access,
+  initialEditing,
+}: {
+  origins: VaultOrigin[];
+  access: RuleAccess;
+  initialEditing: VaultOrigin | null;
+}) {
+  const { form, editing, busy, stale, conflict, rowDisabled, patch, edit, clear, save, remove } = useRuleEditor<
+    VaultOrigin,
+    OriginDraft
+  >({
+    rows: origins,
+    access,
+    initialEditing,
+    empty: emptyOrigin,
+    toForm: originToInput,
+    saveRule: saveVaultOrigin,
+    deleteRule: deleteVaultOrigin,
+  });
+  const { statusText, ttlText } = form;
+  return (
+    <>
+      {conflict}
+      {origins.length === 0 && <p className="text-muted-foreground text-xs">{t("No origins configured.")}</p>}
+      {origins.map((o: VaultOrigin) => (
+        <div key={o.id} className="flex flex-wrap items-center gap-2 border-t pt-2 text-xs">
+          <code className="text-foreground">{o.origin}</code>
+          {o.host_only && <Badge variant="outline">{t("Host only")}</Badge>}
+          {o.auto_verify && <Badge variant="secondary">{t("Auto verify")}</Badge>}
+          {o.verify_url && (
+            <span className="break-all text-muted-foreground">
+              {o.verify_method} {o.verify_url} → {o.verify_status}
+            </span>
+          )}
+          <div className="ml-auto flex gap-1">
+            <Button size="sm" variant="ghost" disabled={rowDisabled(o)} onClick={() => edit(o)}>
+              {t("Edit")}
+            </Button>
+            <Button size="sm" variant="ghost" disabled={rowDisabled(o)} onClick={() => remove(o)}>
+              {t("Delete")}
+            </Button>
+          </div>
+        </div>
+      ))}
+      <div className="grid gap-2 border-t pt-3 sm:grid-cols-2">
+        <div className="grid gap-1 text-xs">
+          {t("Origin or host")}
+          <Input
+            placeholder="https://app.example.test"
+            value={form.origin}
+            disabled={busy || editing !== null}
+            onChange={(e) => patch({ origin: e.target.value })}
+          />
+        </div>
+        <div className="flex items-center gap-2 pt-4 text-xs">
+          <Switch
+            disabled={busy}
+            aria-label={t("Host only")}
+            checked={form.host_only}
+            onCheckedChange={(v) => patch({ host_only: v })}
+          />
+          <span>{t("Host only")}</span>
+        </div>
+        <div className="grid gap-1 text-xs">
+          {t("Verification URL")}
+          <Input
+            disabled={busy}
+            placeholder="https://app.example.test/me"
+            value={form.verify_url}
+            onChange={(e) => patch({ verify_url: e.target.value })}
+          />
+        </div>
+        <div className="grid gap-1 text-xs">
+          {t("Verification method")}
+          <NativeSelect
+            disabled={busy}
+            value={form.verify_method}
+            onChange={(e) => patch({ verify_method: e.target.value })}
+          >
+            <NativeSelectOption value="GET">GET</NativeSelectOption>
+          </NativeSelect>
+        </div>
+        <div className="grid gap-1 text-xs">
+          {t("Expected status")}
+          <Input
+            disabled={busy}
+            type="text"
+            inputMode="numeric"
+            value={statusText}
+            onChange={(e) => {
+              const v = e.target.value;
+              patch({ statusText: v, verify_status: /^\d+$/.test(v) ? Number(v) : form.verify_status });
+            }}
+            onBlur={() => {
+              if (!/^\d+$/.test(statusText)) patch({ statusText: String(form.verify_status) });
+            }}
+          />
+        </div>
+        <div className="grid gap-1 text-xs">
+          {t("Subject JSON path")}
+          <Input
+            disabled={busy}
+            placeholder="user.email"
+            value={form.verify_body_path}
+            onChange={(e) => patch({ verify_body_path: e.target.value })}
+          />
+        </div>
+        <div className="grid gap-1 text-xs">
+          {t("Expected subject")}
+          <Input
+            disabled={busy}
+            placeholder={t("Optional for multi-account JSON")}
+            value={form.verify_expected}
+            onChange={(e) => patch({ verify_expected: e.target.value })}
+          />
+        </div>
+        <div className="grid gap-1 text-xs">
+          {t("Ignored cookies")}
+          <Input
+            disabled={busy}
+            placeholder="_ga, csrf_token"
+            value={form.ignore_cookies}
+            onChange={(e) => patch({ ignore_cookies: e.target.value })}
+          />
+        </div>
+        <div className="grid gap-1 text-xs">
+          {t("Auth headers")}
+          <Input
+            disabled={busy}
+            placeholder="X-API-Key"
+            value={form.auth_headers}
+            onChange={(e) => patch({ auth_headers: e.target.value })}
+          />
+        </div>
+        <div className="grid gap-1 text-xs">
+          {t("Verification TTL (seconds)")}
+          <Input
+            disabled={busy}
+            type="text"
+            inputMode="numeric"
+            value={ttlText}
+            onChange={(e) => {
+              const v = e.target.value;
+              patch({ ttlText: v, verify_ttl_seconds: /^\d+$/.test(v) ? Number(v) : form.verify_ttl_seconds });
+            }}
+            onBlur={() => {
+              if (!/^\d+$/.test(ttlText)) patch({ ttlText: String(form.verify_ttl_seconds) });
+            }}
+          />
+        </div>
+        <div className="flex items-center gap-2 pt-4 text-xs">
+          <Switch
+            disabled={busy}
+            aria-label={t("Auto verify")}
+            checked={form.auto_verify}
+            onCheckedChange={(v) => patch({ auto_verify: v })}
+          />
+          <span>{t("Auto verify")}</span>
+        </div>
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <Button size="sm" disabled={busy || stale || !form.origin.trim()} onClick={save}>
+          {editing ? t("Save") : t("Add origin")}
+        </Button>
+        {editing && (
+          <Button size="sm" variant="ghost" disabled={busy} onClick={clear}>
+            {t("Clear")}
+          </Button>
+        )}
+      </div>
+    </>
+  );
+}
+
+const emptyDenylist: VaultDenylistInput = {
+  pattern: "",
+  exact_host: false,
+  note: "",
+};
+
+function denylistKindLabel(kind: VaultDenylistEntry["match_kind"]): string {
+  switch (kind) {
+    case "domain":
+      return t("Domain and subdomains");
+    case "subdomain":
+      return t("Subdomains only");
+    case "exact_host":
+      return t("Exact host");
+    case "origin":
+      return t("Exact origin");
+    case "cidr":
+      return t("CIDR");
+  }
+}
+
+export function VaultDenylistCard({ policy }: { policy?: string } = {}) {
+  const allowlist = policy === "allowlist";
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>{t("Capture denylist")}</CardTitle>
+        <CardDescription>
+          {allowlist
+            ? t("Only approved sources are eligible. Exclusions take precedence.")
+            : t(
+                "Credentials from proxy traffic are captured in parallel by default. Optional denylist rules skip matching domains, subdomains, origins, or CIDRs.",
+              )}
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="grid gap-3">
+        <VaultRuleList queryKey={denylistKey} load={vaultDenylist}>
+          {({ denylist }, access) => <VaultDenylistEditor entries={denylist} allowlist={allowlist} access={access} />}
+        </VaultRuleList>
+      </CardContent>
+    </Card>
+  );
+}
+
+function VaultDenylistEditor({
+  entries,
+  allowlist,
+  access,
+}: {
+  entries: VaultDenylistEntry[];
+  allowlist: boolean;
+  access: RuleAccess;
+}) {
+  const { form, editing, busy, stale, conflict, rowDisabled, patch, edit, clear, save, remove } = useRuleEditor<
+    VaultDenylistEntry,
+    VaultDenylistInput
+  >({
+    rows: entries,
+    access,
+    empty: emptyDenylist,
+    toForm: (row) => ({ pattern: row.pattern, exact_host: row.match_kind === "exact_host", note: row.note }),
+    saveRule: saveVaultDenylist,
+    deleteRule: deleteVaultDenylist,
+    requireAck: true,
+  });
+  return (
+    <>
+      {conflict}
+      {entries.length === 0 && (
+        <p className="text-muted-foreground text-xs">
+          {allowlist
+            ? t("No denylist rules configured for your account.")
+            : t("No denylist rules configured. All proxied traffic credentials are captured by default.")}
+        </p>
+      )}
+      {entries.map((entry: VaultDenylistEntry) => (
+        <div key={entry.id} className="flex flex-wrap items-center gap-2 border-t pt-2 text-xs">
+          <code className="text-foreground">{entry.pattern}</code>
+          <Badge variant="outline">{denylistKindLabel(entry.match_kind)}</Badge>
+          {entry.note && <span className="break-all text-muted-foreground">{entry.note}</span>}
+          <div className="ml-auto flex gap-1">
+            <Button size="sm" variant="ghost" disabled={rowDisabled(entry)} onClick={() => edit(entry)}>
+              {t("Edit")}
+            </Button>
+            <Button size="sm" variant="ghost" disabled={rowDisabled(entry)} onClick={() => remove(entry)}>
+              {t("Delete")}
+            </Button>
+          </div>
+        </div>
+      ))}
+      <div className="grid gap-2 border-t pt-3 sm:grid-cols-2">
+        <div className="grid gap-1 text-xs">
+          {t("Domain, subdomain, origin, or CIDR")}
+          <Input
+            disabled={busy}
+            placeholder="example.com, *.cdn.example.com, https://host:8443"
+            value={form.pattern}
+            onChange={(e) => patch({ pattern: e.target.value })}
+          />
+        </div>
+        <div className="grid gap-1 text-xs">
+          {t("Note")}
+          <Input
+            disabled={busy}
+            placeholder={t("Optional")}
+            maxLength={256}
+            value={form.note}
+            onChange={(e) => patch({ note: e.target.value })}
+          />
+        </div>
+        <div className="flex items-center gap-2 text-xs sm:col-span-2">
+          <Switch
+            disabled={busy}
+            aria-label={t("Exact host only")}
+            checked={form.exact_host}
+            onCheckedChange={(v) => patch({ exact_host: v })}
+          />
+          <span>{t("Exact host only")}</span>
+          <span className="text-muted-foreground">
+            {t("When off, a bare domain also excludes all of its subdomains.")}
+          </span>
+        </div>
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <Button size="sm" disabled={busy || stale || !form.pattern.trim()} onClick={save}>
+          {editing ? t("Save") : t("Add rule")}
+        </Button>
+        {editing && (
+          <Button size="sm" variant="ghost" disabled={busy} onClick={clear}>
+            {t("Clear")}
+          </Button>
+        )}
+      </div>
+    </>
+  );
+}
+
+function VaultProxySetupCard({ proxyAddr, allowlist = false }: { proxyAddr: string; allowlist?: boolean }) {
   const download = useMutation({
     mutationFn: () => api.downloadVaultProxyCA(),
     onError: (error) => toast.error(vaultErrorMessage(error)),
@@ -1524,9 +1919,11 @@ function VaultProxySetupCard({ proxyAddr }: { proxyAddr: string }) {
       <CardHeader>
         <CardTitle>{t("Proxy & CA setup")}</CardTitle>
         <CardDescription>
-          {t(
-            "Forward authorized browser or proxy traffic through this address and trust its CA certificate to extract sessions for allowed origins.",
-          )}
+          {allowlist
+            ? t("Proxy access does not authorize session storage or reuse.")
+            : t(
+                "Forward authorized browser or proxy traffic through this address and trust its CA certificate. Credentials are captured automatically on a parallel tap pipeline unless excluded by the denylist.",
+              )}
         </CardDescription>
       </CardHeader>
       <CardContent className="flex flex-wrap items-center gap-3 text-xs">

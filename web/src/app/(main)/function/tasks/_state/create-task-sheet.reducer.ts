@@ -124,7 +124,7 @@ export const initialCreateTaskForm: CreateTaskForm = {
   targetGateMode: "auto",
   turbo: true,
   credentials: [],
-  autoBindVaultScope: false,
+  autoBindVaultScope: true,
 };
 
 export const initialCreateTaskSheetState: CreateTaskSheetState = {

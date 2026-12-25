@@ -2090,18 +2090,25 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	}
 	var autoBindPolicy *bool
 	var vaultPolicyActor int64
-	if req.AutoBindVaultScope != nil && *req.AutoBindVaultScope {
+	if req.AutoBindVaultScope != nil {
 		if s.m == nil || s.m.vault == nil || !s.m.vault.enabled || !s.m.vault.live {
-			writeErr(w, 409, "AUTO_BIND_UNAVAILABLE: auto_bind_vault_scope requires a live session vault")
-			return
+			if *req.AutoBindVaultScope {
+				writeErr(w, 409, "AUTO_BIND_UNAVAILABLE: auto_bind_vault_scope requires a live session vault")
+				return
+			}
+		} else {
+			p, ok := requestPrincipal(r)
+			identified := ok && p.UserID > 0 && p.Method != AuthLegacyToken
+			if *req.AutoBindVaultScope && (!identified || !s.m.vault.isAdmin(p.UserID)) {
+				writeErr(w, 403, "ACCESS_DENIED: vault administrator required for auto_bind_vault_scope")
+				return
+			}
+			// An explicit refusal can only narrow the task's authority.
+			if identified {
+				autoBindPolicy = req.AutoBindVaultScope
+				vaultPolicyActor = p.UserID
+			}
 		}
-		p, ok := requestPrincipal(r)
-		if !ok || p.UserID <= 0 || p.Method == AuthLegacyToken || !s.m.vault.isAdmin(p.UserID) {
-			writeErr(w, 403, "ACCESS_DENIED: vault administrator required for auto_bind_vault_scope")
-			return
-		}
-		autoBindPolicy = req.AutoBindVaultScope
-		vaultPolicyActor = p.UserID
 	}
 	if req.TimeoutSeconds < 0 {
 		req.TimeoutSeconds = 0

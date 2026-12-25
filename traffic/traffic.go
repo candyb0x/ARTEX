@@ -254,9 +254,10 @@ type Traffic struct {
 	metadataOnly   atomic.Bool
 	caDir          string
 	observer       atomic.Pointer[func(ProtectedObservation)]
-	// authObserver receives allowlisted exchanges for the live vault. Nil
-	// unless the server configured a live extraction pipeline.
-	authObserver atomic.Pointer[AuthObserver]
+	// authTap runs the decoupled parallel credential-capture sidechain.
+	// Nil unless the server installed a live extraction observer.
+	authTapMu sync.Mutex
+	authTap   atomic.Pointer[authTapPipeline]
 	dir          string
 	addr         string
 	db           *sql.DB
@@ -501,6 +502,7 @@ func openTrafficStore(dir, addr string, protected, private, metadata bool) (*Tra
 		return !t.tunneling(hostOnly(req.Host))
 	})
 	p.AddAddon(&sink{t: t})
+	p.AddAddon(&authTapAddon{t: t})
 	p.AddAddon(&listenerProbeAddon{t: t})
 	t.proxy = p
 	t.sweeping.Go(t.sweepSnapshots) // stops on t.closed; Close waits for it
@@ -807,6 +809,7 @@ func (t *Traffic) Close() error {
 	if t.proxy != nil {
 		proxyErr = t.proxy.Close()
 	}
+	t.SetAuthObserver(nil)
 	t.socksMu.Lock()
 	srv := t.socks
 	t.socks = nil

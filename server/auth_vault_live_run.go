@@ -370,7 +370,7 @@ func (r *vaultRun) AcquireAuthSession(ctx context.Context, ri agent.RunInfo, req
 			return agent.AcquireAuthSessionResult{Reason: "ALIAS_CONFLICT"}, nil
 		}
 	}
-	if !policy.AutoBindVaultScope {
+	if !r.v.effectiveAutoBind(policy) {
 		if existing, err := db.FindPendingVaultAcquisition(ctx, tx, t.ID, e.ID); err == nil {
 			return agent.AcquireAuthSessionResult{
 				Status: "pending_approval", RequestID: existing.ID, SessionKey: existing.SessionKey,
@@ -553,7 +553,7 @@ func (r *vaultRun) prepareManagedHTTP(ctx context.Context, ri agent.RunInfo, req
 		return nil, out, nil
 	}
 	target, origin, host, err := av.TargetOrigin(req.URL)
-	if err != nil || target.Scheme != "https" {
+	if err != nil || (target.Scheme != "https" && (r.v.strict || target.Scheme != "http")) {
 		out.Reason = "SCOPE_DENIED"
 		out.Sent = boolPtr(false)
 		return nil, out, nil

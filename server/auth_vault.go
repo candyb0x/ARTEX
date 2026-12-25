@@ -14,9 +14,12 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	av "github.com/Autumn-27/artex/internal/authvault"
 	"github.com/Autumn-27/artex/traffic"
 	"github.com/google/uuid"
 )
+
+const vaultIngestWorkers = 4
 
 // The offline feature and instance-wide isolation are separate choices.
 // No setting is inferred from historical database contents.
@@ -27,7 +30,10 @@ type vaultService struct {
 	isolated              bool
 	live                  bool
 	strict                bool
+	adminsMu              sync.RWMutex
 	admins                map[int64]bool
+	explicitAdmins        bool
+	defaultOwner          int64
 	observations          chan traffic.ProtectedObservation
 	ingest                chan traffic.AuthTraffic
 	autoVerifyCh          chan autoVerifyJob
@@ -42,6 +48,12 @@ type vaultService struct {
 	extractRefreshTimeout time.Duration
 	extractAllowedFn      func(context.Context, string, string, []int64) (bool, error)
 	extractConfigsFn      func(context.Context, string, string) ([]ingestConfig, error)
+	denylistMu            sync.Mutex
+	denylistRules         []av.DenylistRule
+	denylistUntil         time.Time
+	denylistEpoch         atomic.Uint64
+	denylistLoaded        bool
+	denylistLoadFn        func(context.Context, []int64) ([]av.DenylistRule, error)
 	upstream              atomic.Pointer[url.URL]
 	upstreamBad           atomic.Bool
 	httpState             vaultHTTPState
@@ -311,8 +323,9 @@ func (v *vaultService) isStrictLive() bool { return v != nil && v.live && v.stri
 
 // selectTrafficStore is the single manager storage selector for all vault modes.
 // Protected/isolated modes use OpenProtected; strict live uses zero-persistence
-// OpenPrivate; ordinary live uses isolated metadata-only OpenMetadata; off and
-// synthetic keep the standard traffic recorder untouched.
+// OpenPrivate; ordinary live runs auth capture on a decoupled parallel sidechain
+// and keeps the primary traffic recorder running normally; off and synthetic
+// likewise keep the standard traffic recorder untouched.
 func selectTrafficStore(v *vaultService) (func(string, string) (*traffic.Traffic, error), string) {
 	if v.protectsInstance() {
 		return traffic.OpenProtected, "protected-traffic"
@@ -320,32 +333,165 @@ func selectTrafficStore(v *vaultService) (func(string, string) (*traffic.Traffic
 	if v.restrictsRaw() {
 		return traffic.OpenPrivate, "vault-traffic"
 	}
-	if v != nil && v.live {
-		return traffic.OpenMetadata, "traffic"
-	}
 	return traffic.Open, "traffic"
 }
 
-func (v *vaultService) isAdmin(user int64) bool { return v != nil && user > 0 && v.admins[user] }
+func (v *vaultService) isAdmin(user int64) bool {
+	if v == nil || user <= 0 {
+		return false
+	}
+	v.adminsMu.RLock()
+	ok := v.admins[user]
+	explicit := v.explicitAdmins
+	empty := len(v.admins) == 0
+	v.adminsMu.RUnlock()
+	if ok || explicit || !empty || v.pg == nil {
+		return ok
+	}
+	v.refreshDefaultAdmins(context.Background())
+	v.adminsMu.RLock()
+	ok = v.admins[user]
+	v.adminsMu.RUnlock()
+	return ok
+}
 
 func (v *vaultService) adminIDs() []int64 {
-	if v == nil || len(v.admins) == 0 {
+	if v == nil {
 		return nil
 	}
+	v.adminsMu.RLock()
+	explicit := v.explicitAdmins
+	empty := len(v.admins) == 0
+	if !empty || explicit || v.pg == nil {
+		ids := make([]int64, 0, len(v.admins))
+		for id := range v.admins {
+			if id > 0 {
+				ids = append(ids, id)
+			}
+		}
+		v.adminsMu.RUnlock()
+		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+		return ids
+	}
+	v.adminsMu.RUnlock()
+	v.refreshDefaultAdmins(context.Background())
+	v.adminsMu.RLock()
 	ids := make([]int64, 0, len(v.admins))
 	for id := range v.admins {
 		if id > 0 {
 			ids = append(ids, id)
 		}
 	}
+	v.adminsMu.RUnlock()
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	return ids
 }
 
+func (v *vaultService) resolveDefaultOwner(ctx context.Context) int64 {
+	if v == nil {
+		return 0
+	}
+	v.adminsMu.RLock()
+	owner := v.defaultOwner
+	explicit := v.explicitAdmins
+	if owner == 0 && len(v.admins) > 0 {
+		ids := make([]int64, 0, len(v.admins))
+		for id := range v.admins {
+			if id > 0 {
+				ids = append(ids, id)
+			}
+		}
+		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+		if len(ids) > 0 {
+			owner = ids[0]
+		}
+	}
+	v.adminsMu.RUnlock()
+	if owner > 0 || explicit || v.pg == nil {
+		return owner
+	}
+	v.refreshDefaultAdmins(ctx)
+	v.adminsMu.RLock()
+	owner = v.defaultOwner
+	v.adminsMu.RUnlock()
+	return owner
+}
+
+func (v *vaultService) refreshDefaultAdmins(ctx context.Context) {
+	if v == nil || v.pg == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	qctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	rows, err := v.pg.QueryContext(qctx, `SELECT id, is_break_glass FROM users WHERE disabled_at IS NULL ORDER BY is_break_glass DESC, id ASC`)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+	var breakGlass []int64
+	var firstActive int64
+	for rows.Next() {
+		var id int64
+		var bg bool
+		if err := rows.Scan(&id, &bg); err != nil || id <= 0 {
+			continue
+		}
+		if firstActive == 0 {
+			firstActive = id
+		}
+		if bg {
+			breakGlass = append(breakGlass, id)
+		}
+	}
+	chosen := breakGlass
+	if len(chosen) == 0 && firstActive > 0 {
+		chosen = []int64{firstActive}
+	}
+	if len(chosen) == 0 {
+		return
+	}
+	v.adminsMu.Lock()
+	if !v.explicitAdmins && len(v.admins) == 0 {
+		if v.admins == nil {
+			v.admins = map[int64]bool{}
+		}
+		for _, id := range chosen {
+			v.admins[id] = true
+		}
+		v.defaultOwner = chosen[0]
+	}
+	v.adminsMu.Unlock()
+}
+
+func vaultModeFromEnv() string {
+	mode := strings.TrimSpace(os.Getenv("ARTEX_AUTH_VAULT"))
+	if mode == "" {
+		return "live"
+	}
+	return mode
+}
+
+// effectiveAutoBind returns the active auto_bind_vault_scope setting for a
+// task. In default live mode (non-strict), tasks auto-bind eligible vault
+// sessions by default unless an explicit policy row turned it off; strict mode
+// keeps manual approval by default.
+func (v *vaultService) effectiveAutoBind(p db.VaultPolicy) bool {
+	if v == nil || !v.enabled || !v.live {
+		return false
+	}
+	if p.Revision > 0 {
+		return p.AutoBindVaultScope
+	}
+	return !v.strict
+}
+
 func openVault(pg *db.DB) (*vaultService, error) {
-	mode := os.Getenv("ARTEX_AUTH_VAULT")
+	mode := vaultModeFromEnv()
 	switch mode {
-	case "", "off":
+	case "off":
 		return nil, nil
 	case "locked", "synthetic", "isolated", "live", "live_strict":
 	default:
@@ -353,16 +499,28 @@ func openVault(pg *db.DB) (*vaultService, error) {
 	}
 	v := &vaultService{pg: pg, enabled: mode != "locked", isolated: mode == "isolated" || mode == "locked", live: mode == "live" || mode == "live_strict", strict: mode == "live_strict", admins: map[int64]bool{}, observations: make(chan traffic.ProtectedObservation, 256), ingest: make(chan traffic.AuthTraffic, 512), autoVerifyCh: make(chan autoVerifyJob, 64), extractCache: map[string]extractDecision{}, extractRefreshSet: map[string]uint64{}}
 	if v.enabled {
-		for _, value := range strings.Split(os.Getenv("ARTEX_AUTH_VAULT_ADMINS"), ",") {
-			id, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
-			if err != nil || id <= 0 {
-				return nil, errors.New("ARTEX_AUTH_VAULT_ADMINS requires explicit positive user IDs")
+		if pg == nil {
+			return nil, errors.New("vault database unavailable")
+		}
+		rawAdmins := strings.TrimSpace(os.Getenv("ARTEX_AUTH_VAULT_ADMINS"))
+		if rawAdmins != "" {
+			v.explicitAdmins = true
+			for _, value := range strings.Split(rawAdmins, ",") {
+				id, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+				if err != nil || id <= 0 {
+					return nil, errors.New("ARTEX_AUTH_VAULT_ADMINS requires explicit positive user IDs")
+				}
+				var active bool
+				if err := pg.QueryRow("SELECT EXISTS(SELECT 1 FROM users WHERE id=$1 AND disabled_at IS NULL)", id).Scan(&active); err != nil || !active {
+					return nil, errors.New("vault administrator unavailable")
+				}
+				v.admins[id] = true
+				if v.defaultOwner == 0 {
+					v.defaultOwner = id
+				}
 			}
-			var active bool
-			if err := pg.QueryRow("SELECT EXISTS(SELECT 1 FROM users WHERE id=$1 AND disabled_at IS NULL)", id).Scan(&active); err != nil || !active {
-				return nil, errors.New("vault administrator unavailable")
-			}
-			v.admins[id] = true
+		} else {
+			v.refreshDefaultAdmins(context.Background())
 		}
 	}
 	return v, nil
@@ -461,6 +619,33 @@ func (v *vaultService) runFor(ctx context.Context, gen uint64) {
 			}()
 		}
 	})
+	// Parallel ingest worker pool: denylist filtering, credential parsing,
+	// encryption and PostgreSQL writes run concurrently off both the proxy
+	// monitoring chain and the vault retention ticker.
+	var ingestWG sync.WaitGroup
+	if v.live {
+		for i := 0; i < vaultIngestWorkers; i++ {
+			ingestWG.Add(1)
+			go func() {
+				defer ingestWG.Done()
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case e := <-v.ingest:
+						work, cancel := context.WithTimeout(ctx, 15*time.Second)
+						if err := v.ingestExchange(work, e); err != nil {
+							v.dropped.Add(1)
+							v.writeErrors.Add(1)
+							slog.Warn("vault ingest skipped", "reason", errorCode(err))
+						}
+						cancel()
+					}
+				}
+			}()
+		}
+	}
+	defer ingestWG.Wait()
 	v.maintainFor(ctx, gen)
 	for {
 		select {
@@ -468,14 +653,6 @@ func (v *vaultService) runFor(ctx context.Context, gen uint64) {
 			return
 		case <-ticker.C:
 			v.maintainFor(ctx, gen)
-		case e := <-v.ingest:
-			work, cancel := context.WithTimeout(ctx, 15*time.Second)
-			if err := v.ingestExchange(work, e); err != nil {
-				v.dropped.Add(1)
-				v.writeErrors.Add(1)
-				slog.Warn("vault ingest skipped", "reason", errorCode(err))
-			}
-			cancel()
 		case o := <-v.observations:
 			id, err := strconv.ParseInt(o.TaskID, 10, 64)
 			event, uuidErr := uuid.Parse(o.EventID)

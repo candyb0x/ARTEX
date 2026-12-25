@@ -79,6 +79,10 @@ func (s *Server) registerVault(m *apiMux) {
 		"POST /api/auth-vault/origins":                         "origin_add",
 		"PUT /api/auth-vault/origins/{eid}":                    "origin_update",
 		"DELETE /api/auth-vault/origins/{eid}":                 "origin_delete",
+		"GET /api/auth-vault/denylist":                         "denylist",
+		"POST /api/auth-vault/denylist":                        "denylist_add",
+		"PUT /api/auth-vault/denylist/{eid}":                   "denylist_update",
+		"DELETE /api/auth-vault/denylist/{eid}":                "denylist_delete",
 		"GET /api/auth-vault/acquisitions/pending":             "pending_acquisitions",
 		"GET /api/tasks/{id}/auth-acquisitions":                "acquisitions",
 		"POST /api/tasks/{id}/auth-acquisitions/{aid}/approve": "acquire_approve",
@@ -118,10 +122,7 @@ var vaultTrafficRuntime = func(tr *traffic.Traffic) (present, listening bool, st
 }
 
 func vaultStatusPayload(s *Server, p Principal, ok bool) vaultResponse {
-	mode := strings.TrimSpace(os.Getenv("ARTEX_AUTH_VAULT"))
-	if mode == "" {
-		mode = "off"
-	}
+	mode := vaultModeFromEnv()
 	configured := mode != "off"
 	enabled := configured && mode != "locked"
 	live := mode == "live" || mode == "live_strict"
@@ -218,15 +219,28 @@ func vaultStatusPayload(s *Server, p Principal, ok bool) vaultResponse {
 		state = "starting"
 	}
 
+	capturePolicy := "off"
+	if live && v != nil && enabled {
+		if strict {
+			capturePolicy = "allowlist"
+		} else {
+			capturePolicy = "denylist"
+		}
+	}
 	resp := vaultResponse{
 		"configured": configured, "enabled": enabled, "state": state, "starting": starting,
 		"ready": ready, "degraded": len(reasons) > 0, "degraded_reasons": reasons,
 		"protected": protected, "live": live, "strict": strict,
-		"can_manage_origins": false,
+		"capture_policy":         capturePolicy,
+		"can_manage_origins":     false,
+		"can_manage_denylist":    false,
+		"can_manage_task_policy": false,
 	}
 	isAdmin := v != nil && ok && p.UserID > 0 && p.Method != AuthLegacyToken && v.isAdmin(p.UserID)
 	if live && isAdmin && v != nil && v.enabled {
 		resp["can_manage_origins"] = true
+		resp["can_manage_denylist"] = true
+		resp["can_manage_task_policy"] = true
 	}
 	if isAdmin {
 		resp["listening"] = listening
@@ -366,7 +380,7 @@ func (v *vaultService) access(ctx context.Context, tx *sql.Tx, user, task int64)
 	if err != nil || !active {
 		return false, false, err
 	}
-	manage = v.admins[user] || permission == "manage_auth" || task == 0 // global queries always restrict to the authenticated owner
+	manage = v.isAdmin(user) || permission == "manage_auth" || task == 0 // global queries always restrict to the authenticated owner
 	return manage || permission == "view_auth", manage, nil
 }
 
@@ -427,6 +441,7 @@ func (c *vaultCall) execute(r *http.Request) (any, error) {
 		return nil, invalidVault
 	}
 	noRevision := c.action == "enroll" || c.action == "observe" || c.action == "origin_add" ||
+		c.action == "denylist_add" ||
 		c.action == "policy_set" || c.action == "acquire_approve" || c.action == "acquire_deny"
 	if c.action == "policy_set" {
 		if raw := strings.Trim(r.Header.Get("If-Match"), "\""); raw != "" {
@@ -526,15 +541,32 @@ func (v *vaultService) allowedInTask(ctx context.Context, tx *sql.Tx, t av.Task,
 	if !v.isAdmin(e.Owner) || t.ID <= 0 || t.Ended || (e.Mode == "task_only" && e.Source != t.ID) {
 		return false, nil
 	}
-	var contract bool
-	if err := tx.QueryRowContext(ctx, `SELECT count(DISTINCT o.owner_user_id)=1 AND COALESCE(bool_and(o.owner_user_id=$2),false)
+	denied, err := db.VaultHostDenied(ctx, tx, v.adminIDs(), e.Origin, e.Host)
+	if err != nil {
+		return false, err
+	}
+	if denied {
+		return false, nil
+	}
+	if v.strict {
+		var contract bool
+		if err := tx.QueryRowContext(ctx, `SELECT count(DISTINCT o.owner_user_id)=1 AND COALESCE(bool_and(o.owner_user_id=$2),false)
  FROM auth_vault_origins o JOIN users u ON u.id=o.owner_user_id
  WHERE ((o.host_only=true AND o.host=$4) OR (o.host_only=false AND o.origin=$1))
    AND o.owner_user_id=ANY($3::bigint[]) AND u.disabled_at IS NULL`, e.Origin, e.Owner, v.adminIDs(), e.Host).Scan(&contract); err != nil {
+			return false, err
+		}
+		if !contract {
+			return false, nil
+		}
+		return db.VaultTaskHostAllowed(ctx, tx, t.ID, e.Host)
+	}
+	hasScope, err := db.VaultTaskHasApprovedScope(ctx, tx, t.ID)
+	if err != nil {
 		return false, err
 	}
-	if !contract {
-		return false, nil
+	if !hasScope {
+		return true, nil
 	}
 	return db.VaultTaskHostAllowed(ctx, tx, t.ID, e.Host)
 }
@@ -657,7 +689,13 @@ func (c *vaultCall) read(r *http.Request) (any, error) {
 		if perr != nil {
 			return nil, perr
 		}
-		return vaultResponse{"enabled": true, "synthetic": !c.service.live, "live": c.service.live, "protected": isolated, "can_manage": c.manage, "observations_enabled": isolated && c.task.Observe, "auto_bind_vault_scope": policy.AutoBindVaultScope, "policy_revision": policy.Revision, "sessions": list}, err
+		return vaultResponse{
+			"enabled": true, "synthetic": !c.service.live, "live": c.service.live,
+			"protected": isolated, "can_manage": c.manage, "observations_enabled": isolated && c.task.Observe,
+			"can_manage_task_policy": c.service.live && c.manage && c.service.isAdmin(c.user),
+			"auto_bind_vault_scope":  c.service.effectiveAutoBind(policy), "policy_revision": policy.Revision,
+			"sessions": list,
+		}, err
 	case "entries":
 		query := r.URL.Query()
 		ended := false

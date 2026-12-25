@@ -939,6 +939,7 @@ export default function TasksPage() {
                 tasks={tasks}
                 categories={categories}
                 liveVault={vault.isSuccess && vault.data.live === true}
+                canManageTaskPolicy={vault.isSuccess && vault.data.can_manage_task_policy === true}
                 onCreated={refreshCategoriesAndTasks}
                 onCategoriesChanged={refreshCategoriesAndTasks}
               />
@@ -3192,12 +3193,14 @@ function CreateTaskSheet({
   tasks,
   categories,
   liveVault = false,
+  canManageTaskPolicy = false,
   onCreated,
   onCategoriesChanged,
 }: {
   tasks: Task[];
   categories: TaskCategory[];
   liveVault?: boolean;
+  canManageTaskPolicy?: boolean;
   onCreated: () => void;
   onCategoriesChanged: () => void;
 }) {
@@ -3316,7 +3319,7 @@ function CreateTaskSheet({
         coverageProfile: taskMode === "coverage" ? coverageProfile : undefined,
         targetGate: targetGateMode === "auto" ? undefined : targetGateMode === "on",
         turbo, // always sent explicitly because the server defaults omitted turbo to true
-        autoBindVaultScope: liveVault && autoBindVaultScope ? true : undefined,
+        autoBindVaultScope: liveVault && canManageTaskPolicy ? autoBindVaultScope : undefined,
         interceptRules: interceptRules
           .map((r) => ({ ...r, pattern: r.pattern.trim() }))
           .filter((r) => r.pattern !== ""),
@@ -3605,7 +3608,7 @@ function CreateTaskSheet({
                 </FieldDescription>
               </Field>
             )}
-            {liveVault && (
+            {liveVault && canManageTaskPolicy && (
               <Field>
                 <div className="flex items-center justify-between gap-2">
                   <div className="grid gap-0.5">

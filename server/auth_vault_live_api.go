@@ -293,6 +293,58 @@ var originAllowedFields = map[string]bool{
 	"verify_expected": true, "verify_ttl_seconds": true, "auto_verify": true,
 }
 
+var denylistAllowedFields = map[string]bool{
+	"pattern": true, "exact_host": true, "note": true,
+}
+
+func buildVaultDenylistInput(fields map[string]json.RawMessage, existing *db.VaultDenylistEntry) (db.VaultDenylistInput, error) {
+	var out db.VaultDenylistInput
+	patternRaw := ""
+	exactHost := false
+	note := ""
+	if existing != nil {
+		patternRaw = existing.Pattern
+		exactHost = existing.MatchKind == av.DenyExactHost
+		note = existing.Note
+	}
+	if raw, ok := fields["pattern"]; ok {
+		if err := json.Unmarshal(raw, &patternRaw); err != nil {
+			return out, invalidVault
+		}
+	} else if existing == nil {
+		return out, invalidVault
+	}
+	if raw, ok := fields["exact_host"]; ok {
+		if err := json.Unmarshal(raw, &exactHost); err != nil {
+			return out, invalidVault
+		}
+	}
+	if raw, ok := fields["note"]; ok {
+		if err := json.Unmarshal(raw, &note); err != nil {
+			return out, invalidVault
+		}
+	}
+	note = strings.TrimSpace(note)
+	if len([]rune(note)) > 256 {
+		return out, invalidVault
+	}
+	for _, r := range note {
+		if r < 0x20 || r == 0x7f {
+			return out, invalidVault
+		}
+	}
+	matchKind, normalized, display, err := av.ParseDenylistPattern(patternRaw, exactHost)
+	if err != nil {
+		return out, invalidVault
+	}
+	return db.VaultDenylistInput{
+		Pattern:    display,
+		MatchKind:  matchKind,
+		Normalized: normalized,
+		Note:       note,
+	}, nil
+}
+
 // markAcquisitionDecisions records the server-side decision capability. It
 // mirrors the write transaction gates; clients must not infer it from a list
 // response they can read.
@@ -308,7 +360,7 @@ func (c *vaultCall) markAcquisitionDecisions(list []db.VaultAcquisition) {
 // readLive handles live-only read actions. handled=false falls through to the
 // original read switch.
 func (c *vaultCall) readLive(r *http.Request) (reply any, handled bool, err error) {
-	if !c.service.live && (c.action == "origins" || c.action == "acquisitions" || c.action == "policy" || c.action == "pending_acquisitions") {
+	if !c.service.live && (c.action == "origins" || c.action == "denylist" || c.action == "acquisitions" || c.action == "policy" || c.action == "pending_acquisitions") {
 		return nil, true, missingVault
 	}
 	switch c.action {
@@ -321,6 +373,15 @@ func (c *vaultCall) readLive(r *http.Request) (reply any, handled bool, err erro
 			return nil, true, err
 		}
 		return vaultResponse{"synthetic": !c.service.live, "live": c.service.live, "origins": list}, true, nil
+	case "denylist":
+		if !c.service.isAdmin(c.user) {
+			return nil, true, deniedVault
+		}
+		list, err := db.ListVaultDenylist(c.ctx, c.tx, c.user)
+		if err != nil {
+			return nil, true, err
+		}
+		return vaultResponse{"synthetic": !c.service.live, "live": c.service.live, "denylist": list}, true, nil
 	case "pending_acquisitions":
 		if !c.service.isAdmin(c.user) {
 			return nil, true, deniedVault
@@ -371,7 +432,7 @@ func (c *vaultCall) readLive(r *http.Request) (reply any, handled bool, err erro
 		if err != nil {
 			return nil, true, err
 		}
-		return vaultResponse{"auto_bind_vault_scope": p.AutoBindVaultScope, "revision": p.Revision}, true, nil
+		return vaultResponse{"auto_bind_vault_scope": c.service.effectiveAutoBind(p), "revision": p.Revision}, true, nil
 	}
 	return nil, false, nil
 }
@@ -383,10 +444,33 @@ func (c *vaultCall) requireLive() error {
 	return nil
 }
 
+func (c *vaultCall) collectDenylistAffectedTasks(matchKind, normalized string) error {
+	rows, err := c.tx.QueryContext(c.ctx, `SELECT DISTINCT b.task_id, e.origin, e.host
+ FROM task_auth_sessions b JOIN auth_vault_entries e ON e.id=b.entry_id
+ WHERE b.revoked_at IS NULL AND b.binding_until>clock_timestamp() AND e.source_kind<>'synthetic'`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	seen := map[int64]bool{}
+	for rows.Next() {
+		var taskID int64
+		var origin, host string
+		if err := rows.Scan(&taskID, &origin, &host); err != nil {
+			return err
+		}
+		if taskID > 0 && !seen[taskID] && av.DenylistRuleMatches(matchKind, normalized, origin, host) {
+			seen[taskID] = true
+			c.affected = append(c.affected, taskID)
+		}
+	}
+	return rows.Err()
+}
+
 // changeLive handles live-specific write actions.
 func (c *vaultCall) changeLive() (bool, vaultResponse, error) {
 	switch c.action {
-	case "origin_add", "origin_update", "origin_delete":
+	case "origin_add", "origin_update", "origin_delete", "denylist_add", "denylist_update", "denylist_delete":
 		if !c.service.isAdmin(c.user) {
 			return true, nil, deniedVault
 		}
@@ -398,6 +482,76 @@ func (c *vaultCall) changeLive() (bool, vaultResponse, error) {
 	}
 	ok := vaultResponse{"ok": true, "synthetic": false}
 	switch c.action {
+	case "denylist_add":
+		fields, err := decodeStrictObject(c.body, denylistAllowedFields)
+		if err != nil {
+			return true, nil, err
+		}
+		in, err := buildVaultDenylistInput(fields, nil)
+		if err != nil {
+			return true, nil, err
+		}
+		rec, err := db.CreateVaultDenylist(c.ctx, c.tx, c.user, in)
+		if err != nil {
+			return true, nil, err
+		}
+		if err := c.collectDenylistAffectedTasks(rec.MatchKind, rec.Normalized); err != nil {
+			return true, nil, err
+		}
+		c.invalidateExtract = true
+		c.eid = ""
+		ok["entry"] = rec
+		return true, ok, nil
+	case "denylist_update":
+		did := c.eid
+		existing, err := db.VaultDenylistByID(c.ctx, c.tx, c.user, did, true)
+		if err != nil {
+			return true, nil, err
+		}
+		if c.revision != existing.Revision {
+			return true, nil, staleVault
+		}
+		fields, err := decodeStrictObject(c.body, denylistAllowedFields)
+		if err != nil || len(fields) == 0 {
+			return true, nil, invalidVault
+		}
+		in, err := buildVaultDenylistInput(fields, &existing)
+		if err != nil {
+			return true, nil, err
+		}
+		rec, err := db.UpdateVaultDenylist(c.ctx, c.tx, c.user, did, existing.Revision, in)
+		if errors.Is(err, sql.ErrNoRows) {
+			return true, nil, staleVault
+		}
+		if err != nil {
+			return true, nil, err
+		}
+		if err := c.collectDenylistAffectedTasks(rec.MatchKind, rec.Normalized); err != nil {
+			return true, nil, err
+		}
+		c.invalidateExtract = true
+		c.eid = ""
+		ok["entry"] = rec
+		return true, ok, nil
+	case "denylist_delete":
+		did := c.eid
+		existing, err := db.VaultDenylistByID(c.ctx, c.tx, c.user, did, true)
+		if err != nil {
+			return true, nil, err
+		}
+		if c.revision != existing.Revision {
+			return true, nil, staleVault
+		}
+		deleted, err := db.DeleteVaultDenylist(c.ctx, c.tx, c.user, did, existing.Revision)
+		if err != nil {
+			return true, nil, err
+		}
+		if !deleted {
+			return true, nil, staleVault
+		}
+		c.invalidateExtract = true
+		c.eid = ""
+		return true, ok, nil
 	case "origin_add":
 		fields, err := decodeStrictObject(c.body, originAllowedFields)
 		if err != nil {
@@ -506,7 +660,7 @@ func (c *vaultCall) changeLiveCore() (handled bool, reply vaultResponse, err err
 	}
 	switch c.action {
 	case "policy_set":
-		if !c.manage {
+		if !c.manage || !c.service.isAdmin(c.user) {
 			return true, nil, deniedVault
 		}
 		fields, err := decodeStrictObject(c.body, map[string]bool{"auto_bind_vault_scope": true})

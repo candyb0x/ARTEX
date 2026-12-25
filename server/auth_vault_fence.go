@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"time"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 // All checks here are deny-only. A previously issued snapshot cannot grant
@@ -67,8 +69,15 @@ func (v *vaultService) verificationCurrentAtEpoch(ctx context.Context, tx *sql.T
 	if !v.live || !v.enabled || !v.isAdmin(p.owner) || !vaultUUID(p.contract.ID) {
 		return false, nil
 	}
+	denied, err := db.VaultHostDenied(ctx, tx, v.adminIDs(), p.entry.Origin, p.entry.Host)
+	if err != nil {
+		return false, err
+	}
+	if denied {
+		return false, nil
+	}
 	var current bool
-	err := tx.QueryRowContext(ctx, `SELECT true FROM auth_vault_entries e
+	err = tx.QueryRowContext(ctx, `SELECT true FROM auth_vault_entries e
  JOIN auth_vault_versions v ON v.entry_id=e.id AND v.version=e.current_version
  JOIN auth_vault_origins o ON o.owner_user_id=e.owner_user_id AND ((o.host_only=true AND o.host=e.host) OR (o.host_only=false AND o.origin=e.origin))
  JOIN users u ON u.id=o.owner_user_id

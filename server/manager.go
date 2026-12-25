@@ -591,9 +591,8 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 				m.reloadTamperHooks()
 				if m.vault != nil && m.vault.live {
 					tr.SetAuthObserver(&traffic.AuthObserver{
-						Allow:         m.vault.allowTraffic,
-						Capture:       m.vault.captureTraffic,
-						RedactHeaders: m.vault.redactHeadersForURL,
+						Capture: m.vault.captureTraffic,
+						OnDrop:  m.vault.recordQueueFull,
 					})
 				}
 			}

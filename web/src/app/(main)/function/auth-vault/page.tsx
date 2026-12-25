@@ -114,7 +114,8 @@ export default function SessionVaultPage() {
 
   const live = layoutData.live === true;
   const strict = layoutData.strict === true;
-  const canManageOrigins = live && layoutData.can_manage_origins !== false;
+  const canManageOrigins = live && currentData?.can_manage_origins === true;
+  const canManageDenylist = live && currentData?.can_manage_denylist === true;
   const reasons = currentData?.degraded_reasons ?? [];
   const starting = currentData !== null && (currentData.starting === true || currentData.state === "starting");
   const degraded =
@@ -224,7 +225,10 @@ export default function SessionVaultPage() {
           <OwnerVaultPanel
             ended={false}
             live={live}
+            strict={strict}
             canManageOrigins={canManageOrigins}
+            canManageDenylist={canManageDenylist}
+            capturePolicy={currentData?.capture_policy}
             proxyAddr={layoutData.proxy_addr}
             onRefresh={refreshAll}
             refreshLabel={t("Refresh status and sessions")}
@@ -234,7 +238,9 @@ export default function SessionVaultPage() {
           <OwnerVaultPanel
             ended
             live={live}
+            strict={strict}
             canManageOrigins={false}
+            canManageDenylist={false}
             onRefresh={refreshAll}
             refreshLabel={t("Refresh status and sessions")}
           />

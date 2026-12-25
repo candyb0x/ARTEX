@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -487,4 +488,127 @@ func ValidateAuthHeaderName(name string) bool {
 		}
 	}
 	return true
+}
+
+// Denylist match kinds for traffic credential capture suppression.
+const (
+	DenyDomain    = "domain"     // matches host and all subdomains (*.host)
+	DenySubdomain = "subdomain"  // matches subdomains only (*.host)
+	DenyExactHost = "exact_host" // matches exact normalized host or IP only
+	DenyOrigin    = "origin"     // matches exact normalized scheme://host[:port]
+	DenyCIDR      = "cidr"       // matches literal IP hosts inside CIDR prefix
+)
+
+// DenylistRule is one compiled capture exclusion rule.
+type DenylistRule struct {
+	Pattern    string
+	MatchKind  string
+	Normalized string
+}
+
+// ParseDenylistPattern validates and normalizes an operator capture-denylist
+// pattern. Bare domains exclude the domain and all of its subdomains unless
+// exactHost is true; leading "*." or "." excludes subdomains only; full
+// origins exclude only that exact scheme/host/port; CIDRs exclude matching IPs.
+func ParseDenylistPattern(raw string, exactHost bool) (matchKind, normalized, display string, err error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || len(raw) > 512 {
+		return "", "", "", errors.New("invalid denylist pattern")
+	}
+	for _, r := range raw {
+		if r <= 0x20 || r == 0x7f {
+			return "", "", "", errors.New("invalid denylist pattern")
+		}
+	}
+	if strings.Contains(raw, "://") {
+		if exactHost {
+			return "", "", "", errors.New("exact_host cannot be combined with a full origin")
+		}
+		origin, _, err := NormalizeOrigin(raw)
+		if err != nil {
+			return "", "", "", errors.New("invalid denylist origin")
+		}
+		return DenyOrigin, origin, origin, nil
+	}
+	if strings.Contains(raw, "/") {
+		if exactHost {
+			return "", "", "", errors.New("exact_host cannot be combined with a CIDR")
+		}
+		p, err := netip.ParsePrefix(raw)
+		if err != nil {
+			return "", "", "", errors.New("invalid denylist CIDR")
+		}
+		canon := p.Masked().String()
+		return DenyCIDR, canon, canon, nil
+	}
+	if strings.HasPrefix(raw, "*.") || strings.HasPrefix(raw, ".") {
+		if exactHost {
+			return "", "", "", errors.New("exact_host cannot be combined with a wildcard subdomain")
+		}
+		base := strings.TrimPrefix(strings.TrimPrefix(raw, "*."), ".")
+		if base == "" || strings.Contains(base, "*") {
+			return "", "", "", errors.New("invalid denylist subdomain")
+		}
+		h, err := NormalizeHost(base)
+		if err != nil || net.ParseIP(h) != nil {
+			return "", "", "", errors.New("invalid denylist subdomain")
+		}
+		return DenySubdomain, h, "*." + h, nil
+	}
+	if strings.Contains(raw, "*") {
+		return "", "", "", errors.New("wildcards are only supported as a leading '*.' prefix")
+	}
+	// Bare host or IP (reject host:port without scheme so port rules stay unambiguous).
+	if h, p, serr := net.SplitHostPort(raw); serr == nil && h != "" && p != "" {
+		if ip := net.ParseIP(raw); ip == nil {
+			return "", "", "", errors.New("include scheme (http:// or https://) when specifying a port")
+		}
+	}
+	h, err := NormalizeHost(raw)
+	if err != nil {
+		return "", "", "", errors.New("invalid denylist host")
+	}
+	if net.ParseIP(h) != nil || exactHost {
+		return DenyExactHost, h, h, nil
+	}
+	return DenyDomain, h, h, nil
+}
+
+// DenylistRuleMatches reports whether a single denylist rule matches the
+// normalized (origin, host) pair.
+func DenylistRuleMatches(matchKind, normalized, origin, host string) bool {
+	if normalized == "" || host == "" {
+		return false
+	}
+	switch matchKind {
+	case DenyOrigin:
+		return origin != "" && origin == normalized
+	case DenyExactHost:
+		return host == normalized
+	case DenyDomain:
+		return host == normalized || strings.HasSuffix(host, "."+normalized)
+	case DenySubdomain:
+		return host != normalized && strings.HasSuffix(host, "."+normalized)
+	case DenyCIDR:
+		ip, err := netip.ParseAddr(strings.Trim(host, "[]"))
+		if err != nil {
+			return false
+		}
+		pfx, err := netip.ParsePrefix(normalized)
+		if err != nil {
+			return false
+		}
+		return pfx.Contains(ip.Unmap())
+	}
+	return false
+}
+
+// DenylistMatches reports whether any rule in rules excludes (origin, host).
+func DenylistMatches(rules []DenylistRule, origin, host string) bool {
+	for _, r := range rules {
+		if DenylistRuleMatches(r.MatchKind, r.Normalized, origin, host) {
+			return true
+		}
+	}
+	return false
 }

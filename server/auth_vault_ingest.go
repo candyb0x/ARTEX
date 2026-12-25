@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net"
 	"net/http"
@@ -44,18 +45,84 @@ type extractDecision struct {
 	until         time.Time
 }
 
-// invalidateExtractCache drops the short-lived allowlist decision cache after
-// an operator changes origins or an approved task scope. A new epoch also
-// prevents an in-flight refresh from publishing a stale decision.
+// invalidateExtractCache drops the short-lived policy and denylist caches
+// after an operator changes origins, denylist rules or an approved task scope.
+// New epochs prevent an in-flight refresh from publishing a stale decision.
 func (v *vaultService) invalidateExtractCache() {
 	if v == nil {
 		return
 	}
 	v.extractMu.Lock()
+	// Invalidate both caches before making the next generation visible.
+	// A new decision must never be computed against the old exclusions.
+	v.invalidateDenylistCache()
 	v.extractEpoch.Add(1)
 	v.extractCache = map[string]extractDecision{}
 	v.extractRefreshSet = map[string]uint64{}
 	v.extractMu.Unlock()
+}
+
+func (v *vaultService) invalidateDenylistCache() {
+	if v == nil {
+		return
+	}
+	v.denylistMu.Lock()
+	v.denylistEpoch.Add(1)
+	v.denylistRules = nil
+	v.denylistUntil = time.Time{}
+	v.denylistLoaded = false
+	v.denylistMu.Unlock()
+}
+
+func (v *vaultService) loadDenylistRules(ctx context.Context) ([]av.DenylistRule, error) {
+	if v == nil {
+		return nil, nil
+	}
+	now := time.Now()
+	v.denylistMu.Lock()
+	if v.denylistLoaded && now.Before(v.denylistUntil) {
+		rules := append([]av.DenylistRule(nil), v.denylistRules...)
+		v.denylistMu.Unlock()
+		return rules, nil
+	}
+	epoch := v.denylistEpoch.Load()
+	v.denylistMu.Unlock()
+
+	admins := v.adminIDs()
+	var rules []av.DenylistRule
+	var err error
+	if v.denylistLoadFn != nil {
+		rules, err = v.denylistLoadFn(ctx, admins)
+	} else if v.pg != nil {
+		rules, err = db.ListActiveVaultDenylistRules(ctx, v.pg, admins)
+	} else {
+		return nil, errors.New("exclusion rules unavailable")
+	}
+	if err != nil {
+		return nil, err
+	}
+	v.denylistMu.Lock()
+	if v.denylistEpoch.Load() != epoch {
+		v.denylistMu.Unlock()
+		return nil, errors.New("exclusion rules changed during read")
+	}
+	v.denylistRules = append([]av.DenylistRule(nil), rules...)
+	v.denylistUntil = time.Now().Add(5 * time.Second)
+	v.denylistLoaded = true
+	v.denylistMu.Unlock()
+	return rules, nil
+}
+
+// isCaptureDenied evaluates the optional capture denylist on the parallel
+// ingest pipeline. An empty denylist denies nothing (capture-all by default
+// in non-strict live mode).
+func (v *vaultService) isCaptureDenied(ctx context.Context, origin, host string) (bool, error) {
+	rules, err := v.loadDenylistRules(ctx)
+	if err != nil {
+		v.permissionUnknown.Add(1)
+		return true, err
+	}
+	return av.DenylistMatches(rules, origin, host), nil
 }
 
 func (v *vaultService) extractAllowed(ctx context.Context, origin, host string) (bool, error) {
@@ -64,6 +131,13 @@ func (v *vaultService) extractAllowed(ctx context.Context, origin, host string) 
 	}
 	if v.pg == nil {
 		return false, nil
+	}
+	denied, err := v.isCaptureDenied(ctx, origin, host)
+	if err != nil || denied {
+		return false, err
+	}
+	if !v.strict {
+		return v.resolveDefaultOwner(ctx) > 0, nil
 	}
 	return v.pg.VaultExtractionAllowed(ctx, origin, host, v.adminIDs())
 }
@@ -90,19 +164,23 @@ func (v *vaultService) refreshExtractDecision(ctx context.Context, key, origin, 
 	if allowed {
 		if cfgs, cerr := v.extractConfigs(ctx, origin, host); cerr != nil {
 			v.permissionUnknown.Add(1)
-		} else if len(cfgs) == 1 {
+			allowed = false
+		} else if len(cfgs) != 1 || !v.isAdmin(cfgs[0].owner) {
+			allowed = false
+		} else {
 			redact = append([]string(nil), cfgs[0].authHeaders...)
 		}
 	}
 	dec := extractDecision{allowed: allowed, redactHeaders: redact, until: time.Now().Add(5 * time.Second)}
 	v.extractMu.Lock()
-	if v.extractEpoch.Load() == epoch {
-		if v.extractCache == nil {
-			v.extractCache = map[string]extractDecision{}
-		}
-		v.extractCache[key] = dec
+	defer v.extractMu.Unlock()
+	if v.extractEpoch.Load() != epoch || ctx.Err() != nil {
+		return extractDecision{}
 	}
-	v.extractMu.Unlock()
+	if v.extractCache == nil {
+		v.extractCache = map[string]extractDecision{}
+	}
+	v.extractCache[key] = dec
 	return dec
 }
 
@@ -248,10 +326,11 @@ func (v *vaultService) redactHeadersForURL(u *url.URL) []string {
 }
 
 type ingestConfig struct {
-	owner       int64
-	ignore      map[string]bool
-	authHeaders []string
-	autoVerify  bool
+	owner             int64
+	ignore            map[string]bool
+	authHeaders       []string
+	autoVerify        bool
+	hasVerifyContract bool
 }
 
 type autoVerifyJob struct {
@@ -287,11 +366,15 @@ func (v *vaultService) autoVerifyWorker(ctx context.Context) {
 }
 
 func (v *vaultService) ingestConfigs(ctx context.Context, origin, host string) ([]ingestConfig, error) {
+	denied, err := v.isCaptureDenied(ctx, origin, host)
+	if err != nil || denied {
+		return nil, err
+	}
 	admins := v.adminIDs()
 	if len(admins) == 0 {
 		return nil, nil
 	}
-	rows, err := v.pg.QueryContext(ctx, `SELECT o.owner_user_id,o.ignore_cookies,o.auth_headers,o.auto_verify
+	rows, err := v.pg.QueryContext(ctx, `SELECT o.owner_user_id,o.ignore_cookies,o.auth_headers,o.auto_verify,o.verify_url
  FROM auth_vault_origins o
  JOIN users u ON u.id=o.owner_user_id
  WHERE u.disabled_at IS NULL
@@ -306,16 +389,21 @@ func (v *vaultService) ingestConfigs(ctx context.Context, origin, host string) (
 	seen := map[int64]bool{}
 	for rows.Next() {
 		var owner int64
-		var ignoreRaw, headersRaw string
+		var ignoreRaw, headersRaw, verifyURL string
 		var auto bool
-		if err := rows.Scan(&owner, &ignoreRaw, &headersRaw, &auto); err != nil {
+		if err := rows.Scan(&owner, &ignoreRaw, &headersRaw, &auto, &verifyURL); err != nil {
 			return nil, err
 		}
 		if !v.isAdmin(owner) || seen[owner] {
 			continue
 		}
 		seen[owner] = true
-		cfg := ingestConfig{owner: owner, ignore: av.ParseIgnoreCookies(ignoreRaw), autoVerify: auto}
+		cfg := ingestConfig{
+			owner:             owner,
+			ignore:            av.ParseIgnoreCookies(ignoreRaw),
+			autoVerify:        auto,
+			hasVerifyContract: strings.TrimSpace(verifyURL) != "",
+		}
 		for _, h := range av.ParseAuthHeaders(headersRaw) {
 			if !strings.EqualFold(h, "cookie") && !strings.EqualFold(h, "authorization") && av.ValidateAuthHeaderName(h) {
 				cfg.authHeaders = append(cfg.authHeaders, h)
@@ -326,12 +414,20 @@ func (v *vaultService) ingestConfigs(ctx context.Context, origin, host string) (
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	// A target permission is not consent to take custody. Never assign a
-	// record to the first administrator or copy it to multiple owners.
-	if len(out) != 1 {
+	if len(out) == 1 {
+		return out, nil
+	}
+	if len(out) > 1 {
 		return nil, nil
 	}
-	return out, nil
+	// In default live mode (non-strict), capture all non-denylisted traffic
+	// under the default vault owner without requiring an allowlist row.
+	if !v.strict {
+		if owner := v.resolveDefaultOwner(ctx); owner > 0 {
+			return []ingestConfig{{owner: owner}}, nil
+		}
+	}
+	return nil, nil
 }
 
 // captureTraffic runs in the proxy response path. It never blocks the target
@@ -457,22 +553,21 @@ type extractCandidate struct {
 type exchangeParse struct {
 	candidates  []extractCandidate
 	invalidated []string
+	stale       []string
+	staleReason string
 }
 
 // parseAuthExchange extracts at most one credential candidate per identity from
 // one request/response exchange. Components from different exchanges or
 // ambiguous duplicate fields are never combined. It also reports the request
 // credential's fingerprint when the response explicitly deletes a required
-// cookie so the caller can terminate the matching live entry.
+// cookie (invalidate) or returns 401 / a login redirect (stale).
 func parseAuthExchange(e traffic.AuthTraffic, cfg ingestConfig, at time.Time) exchangeParse {
 	if e.URL == nil {
 		return exchangeParse{}
 	}
 	origin, host, err := av.NormalizeOrigin(e.URL.Scheme + "://" + e.URL.Host)
 	if err != nil {
-		return exchangeParse{}
-	}
-	if e.ResponseStatus == http.StatusUnauthorized {
 		return exchangeParse{}
 	}
 	path := e.URL.EscapedPath()
@@ -579,6 +674,21 @@ func parseAuthExchange(e traffic.AuthTraffic, cfg ingestConfig, at time.Time) ex
 			return exchangeParse{}
 		}
 	}
+	// Unauthorized or login-redirect responses never produce a fresh candidate;
+	// if the request carried an existing credential, mark that entry stale so
+	// agents stop using an expired/rejected session immediately.
+	if e.ResponseStatus == http.StatusUnauthorized {
+		if oldFingerprint != "" {
+			return exchangeParse{stale: []string{oldFingerprint}, staleReason: "AUTHENTICATION_REQUIRED"}
+		}
+		return exchangeParse{}
+	}
+	if loginRedirect(e.ResponseStatus, e.ResponseHeader) {
+		if oldFingerprint != "" {
+			return exchangeParse{stale: []string{oldFingerprint}, staleReason: "LOGIN_REDIRECT"}
+		}
+		return exchangeParse{}
+	}
 
 	// Login-style response: no request credential, new session cookies issued.
 	if !requestPayload.HasMaterial() {
@@ -660,6 +770,26 @@ func classifyAuthKind(p av.CredentialPayload) string {
 	return ""
 }
 
+func proxyActorRef(p av.CredentialPayload) string {
+	if p.Authorization != "" {
+		if token, ok := av.BearerToken(p.Authorization); ok {
+			if info, err := av.ParseJWT(token); err == nil {
+				for _, key := range []string{"preferred_username", "username", "email", "sub"} {
+					if raw, ok := info.Claims[key].(string); ok {
+						if actor := safeActorRef(raw); actor != "" && !looksSignedOut(actor) {
+							return actor
+						}
+					}
+				}
+			}
+		}
+	}
+	if p.AuthKind != "" {
+		return "proxy:" + p.AuthKind
+	}
+	return "proxy"
+}
+
 func (v *vaultService) ingestExchange(ctx context.Context, e traffic.AuthTraffic) error {
 	if e.URL == nil {
 		return nil
@@ -683,6 +813,7 @@ func (v *vaultService) ingestExchange(ctx context.Context, e traffic.AuthTraffic
 	if len(sourceRef) > 128 {
 		sourceRef = sourceRef[:128]
 	}
+	exchangeActive := e.ResponseStatus >= 200 && e.ResponseStatus < 400 && !loginRedirect(e.ResponseStatus, e.ResponseHeader)
 	for _, cfg := range configs {
 		parsed := parseAuthExchange(e, cfg, at)
 		for _, fp := range parsed.invalidated {
@@ -698,15 +829,33 @@ func (v *vaultService) ingestExchange(ctx context.Context, e traffic.AuthTraffic
 				return err
 			}
 		}
+		for _, fp := range parsed.stale {
+			tx, err := v.pg.BeginTx(ctx, nil)
+			if err != nil {
+				return err
+			}
+			if _, err := db.StaleVaultCredentialByFingerprint(ctx, tx, cfg.owner, origin, fp, parsed.staleReason); err != nil {
+				_ = tx.Rollback()
+				return err
+			}
+			if err := tx.Commit(); err != nil {
+				return err
+			}
+		}
 		for _, cand := range parsed.candidates {
+			autoActivate := !v.strict && !cfg.hasVerifyContract && exchangeActive
+			actorRef := ""
+			if autoActivate {
+				actorRef = proxyActorRef(cand.payload)
+			}
 			tx, err := v.pg.BeginTx(ctx, nil)
 			if err != nil {
 				return err
 			}
 			res, err := v.pg.IngestVaultCredential(ctx, tx, db.VaultIngestInput{
 				Owner: cfg.owner, Origin: origin, Host: host, AuthKind: cand.payload.AuthKind,
-				Mode: "reusable", SourceRef: sourceRef, Payload: cand.payload, ExtractedAt: at,
-				SupersedesFingerprint: cand.supersedes,
+				Mode: "reusable", SourceRef: sourceRef, ActorRef: actorRef, AutoActivate: autoActivate,
+				Payload: cand.payload, ExtractedAt: at, SupersedesFingerprint: cand.supersedes,
 			})
 			if err != nil {
 				_ = tx.Rollback()

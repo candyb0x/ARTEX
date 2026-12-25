@@ -62,6 +62,7 @@ export type TaskVault = {
   can_manage: boolean;
   observations_enabled: boolean;
   auto_bind_vault_scope?: boolean;
+  can_manage_task_policy?: boolean;
   policy_revision?: number;
   sessions: TaskBinding[];
 };
@@ -141,7 +142,10 @@ export type VaultStatus = {
   degraded_reasons?: string[];
   live?: boolean;
   strict?: boolean;
+  capture_policy?: string;
   can_manage_origins?: boolean;
+  can_manage_denylist?: boolean;
+  can_manage_task_policy?: boolean;
   listening?: boolean;
   background?: string;
   recorder?: string;
@@ -209,7 +213,12 @@ export async function vaultStatus(signal: AbortSignal): Promise<VaultStatus> {
         : {}),
       ...(typeof status.live === "boolean" ? { live: status.live } : {}),
       ...(typeof status.strict === "boolean" ? { strict: status.strict } : {}),
+      ...(typeof status.capture_policy === "string" ? { capture_policy: status.capture_policy } : {}),
       ...(typeof status.can_manage_origins === "boolean" ? { can_manage_origins: status.can_manage_origins } : {}),
+      ...(typeof status.can_manage_denylist === "boolean" ? { can_manage_denylist: status.can_manage_denylist } : {}),
+      ...(typeof status.can_manage_task_policy === "boolean"
+        ? { can_manage_task_policy: status.can_manage_task_policy }
+        : {}),
       ...(typeof status.listening === "boolean" ? { listening: status.listening } : {}),
       ...(typeof status.background === "string" ? { background: status.background } : {}),
       ...(typeof status.recorder === "string" ? { recorder: status.recorder } : {}),
@@ -388,16 +397,45 @@ export type VaultOrigin = {
 
 export type VaultOriginInput = Omit<VaultOrigin, "id" | "host" | "revision" | "created_at" | "updated_at">;
 
+function isOriginEntry(row: unknown): row is VaultOrigin {
+  if (!row || typeof row !== "object") return false;
+  const item = row as Partial<VaultOrigin>;
+  return (
+    [item.id, item.origin, item.host].every((value) => typeof value === "string" && value.trim().length > 0) &&
+    typeof item.host_only === "boolean" &&
+    typeof item.auto_verify === "boolean" &&
+    typeof item.auth_headers === "string" &&
+    typeof item.ignore_cookies === "string" &&
+    typeof item.verify_url === "string" &&
+    typeof item.verify_method === "string" &&
+    typeof item.verify_body_path === "string" &&
+    typeof item.verify_expected === "string" &&
+    typeof item.verify_status === "number" &&
+    Number.isInteger(item.verify_status) &&
+    item.verify_status >= 100 &&
+    item.verify_status <= 599 &&
+    typeof item.verify_ttl_seconds === "number" &&
+    Number.isInteger(item.verify_ttl_seconds) &&
+    item.verify_ttl_seconds >= 30 &&
+    item.verify_ttl_seconds <= 3600 &&
+    typeof item.revision === "number" &&
+    Number.isSafeInteger(item.revision) &&
+    item.revision > 0
+  );
+}
+
 export async function vaultOrigins(signal: AbortSignal) {
-  const data = await http<{ live?: boolean; origins?: VaultOrigin[] }>("/auth-vault/origins", {
+  const data = await http<{ live?: boolean; origins?: unknown }>("/auth-vault/origins", {
     cache: "no-store",
     signal,
   });
-  if (typeof data?.live !== "boolean") throw new Error(t("Invalid request"));
-  return { live: data.live, origins: Array.isArray(data.origins) ? data.origins : [] };
+  if (data?.live !== true || !Array.isArray(data.origins) || !data.origins.every(isOriginEntry)) {
+    throw new Error(t("Invalid request"));
+  }
+  return { live: data.live, origins: data.origins };
 }
 
-export async function saveVaultOrigin(input: VaultOriginInput, existing?: VaultOrigin) {
+export async function saveVaultOrigin(input: VaultOriginInput, existing?: VaultOrigin, signal?: AbortSignal) {
   const headers: Record<string, string> = { "Idempotency-Key": idempotencyKey() };
   if (existing) headers["If-Match"] = String(existing.revision);
   const path = existing ? `/auth-vault/origins/${encodeURIComponent(existing.id)}` : "/auth-vault/origins";
@@ -417,15 +455,93 @@ export async function saveVaultOrigin(input: VaultOriginInput, existing?: VaultO
   };
   return http<VaultOrigin | { origin?: VaultOrigin }>(path, {
     method: existing ? "PUT" : "POST",
+    signal,
     headers,
     body: JSON.stringify(body),
   });
 }
 
-export async function deleteVaultOrigin(origin: VaultOrigin) {
+export async function deleteVaultOrigin(origin: VaultOrigin, signal?: AbortSignal) {
   return http<unknown>(`/auth-vault/origins/${encodeURIComponent(origin.id)}`, {
     method: "DELETE",
+    signal,
     headers: { "Idempotency-Key": idempotencyKey(), "If-Match": String(origin.revision) },
+  });
+}
+
+export type VaultDenylistEntry = {
+  id: string;
+  pattern: string;
+  match_kind: "domain" | "subdomain" | "exact_host" | "origin" | "cidr";
+  normalized: string;
+  note: string;
+  revision: number;
+  created_at: string;
+  updated_at: string;
+};
+
+export type VaultDenylistInput = {
+  pattern: string;
+  exact_host: boolean;
+  note: string;
+};
+
+function isDenylistEntry(row: unknown): row is VaultDenylistEntry {
+  if (!row || typeof row !== "object") return false;
+  const item = row as Partial<VaultDenylistEntry>;
+  return (
+    typeof item.id === "string" &&
+    item.id.trim().length > 0 &&
+    typeof item.pattern === "string" &&
+    item.pattern.trim().length > 0 &&
+    typeof item.normalized === "string" &&
+    item.normalized.length > 0 &&
+    typeof item.match_kind === "string" &&
+    ["domain", "subdomain", "exact_host", "origin", "cidr"].includes(item.match_kind) &&
+    typeof item.note === "string" &&
+    typeof item.revision === "number" &&
+    Number.isSafeInteger(item.revision) &&
+    item.revision > 0
+  );
+}
+
+export async function vaultDenylist(signal: AbortSignal) {
+  const data = await http<{ live?: boolean; denylist?: VaultDenylistEntry[] }>("/auth-vault/denylist", {
+    cache: "no-store",
+    signal,
+  });
+  if (data?.live !== true || !Array.isArray(data.denylist) || !data.denylist.every(isDenylistEntry)) {
+    throw new Error(t("Invalid request"));
+  }
+  return { live: data.live, denylist: data.denylist };
+}
+
+export async function saveVaultDenylist(
+  input: VaultDenylistInput,
+  existing?: VaultDenylistEntry,
+  signal?: AbortSignal,
+) {
+  const headers: Record<string, string> = { "Idempotency-Key": idempotencyKey() };
+  if (existing) headers["If-Match"] = String(existing.revision);
+  const path = existing ? `/auth-vault/denylist/${encodeURIComponent(existing.id)}` : "/auth-vault/denylist";
+  const body: VaultDenylistInput = {
+    pattern: input.pattern.trim(),
+    exact_host: input.exact_host,
+    note: input.note.trim(),
+  };
+  return http<{ ok?: boolean; entry?: VaultDenylistEntry }>(path, {
+    method: existing ? "PUT" : "POST",
+    signal,
+    headers,
+    body: JSON.stringify(body),
+  });
+}
+
+export async function deleteVaultDenylist(entry: VaultDenylistEntry, signal?: AbortSignal) {
+  return http<{ ok?: boolean }>(`/auth-vault/denylist/${encodeURIComponent(entry.id)}`, {
+    method: "DELETE",
+    signal,
+    headers: { "Idempotency-Key": idempotencyKey(), "If-Match": String(entry.revision) },
   });
 }
 
