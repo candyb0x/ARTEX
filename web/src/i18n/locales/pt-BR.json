@@ -3111,5 +3111,11 @@
   "The list may be out of date. Your draft is preserved.": "A lista pode estar desatualizada. Seu rascunho foi mantido.",
   "The rule changed on the server. Your draft is based on an older version.": "A regra foi alterada no servidor. Seu rascunho usa uma versão anterior.",
   "This rule was removed. Your draft is still available.": "Esta regra foi removida. Seu rascunho ainda está disponível.",
-  "Discard draft and load latest version": "Descartar rascunho e carregar a versão mais recente"
+  "Discard draft and load latest version": "Descartar rascunho e carregar a versão mais recente",
+  "Filter loaded history by origin or host": "Filtrar o histórico carregado por origem ou host",
+  "Filter loaded sessions by origin or host": "Filtrar as sessões carregadas por origem ou host",
+  "Verification & extraction rules": "Regras de verificação e extração",
+  "Optional per-origin rules for verification URLs, custom auth headers, and ignored cookies. Default capture-all still applies.": "Regras opcionais por origem para URLs de verificação, cabeçalhos de autenticação personalizados e cookies ignorados. A captura global padrão continua ativa.",
+  "Configure a verification URL for this origin first": "Configure primeiro uma URL de verificação para esta origem",
+  "No verification URL": "Sem URL de verificação"
 }

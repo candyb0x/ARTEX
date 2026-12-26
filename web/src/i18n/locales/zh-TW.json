@@ -3111,5 +3111,11 @@
   "The list may be out of date. Your draft is preserved.": "清單可能已過期。已保留你的草稿。",
   "The rule changed on the server. Your draft is based on an older version.": "伺服器上的規則已更新。你的草稿是以舊版本為基礎。",
   "This rule was removed. Your draft is still available.": "這條規則已被刪除。你的草稿仍然保留。",
-  "Discard draft and load latest version": "捨棄草稿並載入最新版本"
+  "Discard draft and load latest version": "捨棄草稿並載入最新版本",
+  "Filter loaded history by origin or host": "依來源或主機篩選已載入的歷史記錄",
+  "Filter loaded sessions by origin or host": "依來源或主機篩選已載入的工作階段",
+  "Verification & extraction rules": "來源核驗契約與擷取規則（選填）",
+  "Optional per-origin rules for verification URLs, custom auth headers, and ignored cookies. Default capture-all still applies.": "依需求為指定來源設定核驗 URL、自訂認證標頭與忽略 Cookie。不會限制預設的全域自動擷取。",
+  "Configure a verification URL for this origin first": "請先為此來源設定核驗 URL",
+  "No verification URL": "未設定核驗 URL"
 }

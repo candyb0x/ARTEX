@@ -3111,5 +3111,11 @@
   "The list may be out of date. Your draft is preserved.": "Liste güncel olmayabilir. Taslağınız korundu.",
   "The rule changed on the server. Your draft is based on an older version.": "Kural sunucuda değiştirildi. Taslağınız eski bir sürüme dayanıyor.",
   "This rule was removed. Your draft is still available.": "Bu kural silindi. Taslağınıza hâlâ erişebilirsiniz.",
-  "Discard draft and load latest version": "Taslağı sil ve en son sürümü yükle"
+  "Discard draft and load latest version": "Taslağı sil ve en son sürümü yükle",
+  "Filter loaded history by origin or host": "Yüklenen geçmişi kaynağa veya ana makineye göre filtrele",
+  "Filter loaded sessions by origin or host": "Yüklenen oturumları kaynağa veya ana makineye göre filtrele",
+  "Verification & extraction rules": "Doğrulama ve çıkarma kuralları",
+  "Optional per-origin rules for verification URLs, custom auth headers, and ignored cookies. Default capture-all still applies.": "Doğrulama URL’leri, özel kimlik doğrulama başlıkları ve yoksayılan çerezler için isteğe bağlı kaynak bazlı kurallar. Varsayılan tümünü yakalama politikası geçerliliğini korur.",
+  "Configure a verification URL for this origin first": "Önce bu kaynak için bir doğrulama URL’si yapılandırın",
+  "No verification URL": "Doğrulama URL’si yok"
 }

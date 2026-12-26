@@ -1,6 +1,7 @@
 package traffic
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"runtime"
@@ -117,11 +118,11 @@ func nonblankField(values []string) bool {
 
 // go-mitmproxy v1.9.5 writes transport errors and full request URLs directly
 // to the process logrus logger, outside the recorder's callbacks. It has no
-// per-proxy logger option. Install once on protected listener startup only.
+// per-proxy logger option. Install once before constructing any proxy.
 // Keep protecting the dependency after listener shutdown because hijacked
 // connections can still log. Leave unrelated components' logs and logger
 // configuration alone.
-var installProtectedLogGuard = sync.OnceFunc(func() {
+var installProxyLogGuard = sync.OnceFunc(func() {
 	logrus.AddHook(proxyLogGuard{})
 })
 
@@ -136,8 +137,18 @@ func (proxyLogGuard) Fire(entry *logrus.Entry) error {
 	for {
 		frame, more := frames.Next()
 		if strings.HasPrefix(frame.Function, "github.com/lqqyt2423/go-mitmproxy/") {
+			// The dependency has already formatted the error (including its
+			// URL). Preserve severity, code location and fixed reason codes only.
+			fields := logrus.Fields{"component": frame.Function}
+			msg := strings.TrimSpace(entry.Message)
+			switch {
+			case strings.HasSuffix(msg, context.Canceled.Error()):
+				fields["reason"] = "context_canceled"
+			case strings.HasSuffix(msg, context.DeadlineExceeded.Error()):
+				fields["reason"] = "deadline_exceeded"
+			}
 			entry.Message = "protected proxy event"
-			entry.Data = logrus.Fields{}
+			entry.Data = fields
 			break
 		}
 		if !more {

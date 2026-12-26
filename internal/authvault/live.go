@@ -375,8 +375,46 @@ func ParseJWT(token string) (JWTInfo, error) {
 	return info, nil
 }
 
-// AuthorizationCredential accepts a well-formed Authorization value with one of
-// the common token schemes. The returned scheme is lower-case.
+// nonReplayableAuthSchemes lists challenge/per-request signature schemes whose
+// Authorization header cannot be replayed across different requests or URLs.
+var nonReplayableAuthSchemes = map[string]bool{
+	"digest":           true,
+	"aws4-hmac-sha256": true,
+	"sapisidhash":      true,
+	"sapisid1phash":    true,
+	"sapisid3phash":    true,
+	"hoba":             true,
+	"negotiate":        true,
+	"ntlm":             true,
+	"mutual":           true,
+	"scram-sha-1":      true,
+	"scram-sha-256":    true,
+	"vapid":            true,
+	"dpop":             true,
+	"gnap":             true,
+	"oauth1":           true,
+}
+
+func validAuthSchemeName(scheme string) bool {
+	if len(scheme) < 2 || len(scheme) > 48 {
+		return false
+	}
+	for i, r := range scheme {
+		if i == 0 && !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')) {
+			return false
+		}
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+// AuthorizationCredential accepts a well-formed Authorization value carrying a
+// replayable credential scheme (standard Bearer/Token/Basic/ApiKey/OAuth or
+// custom opaque token schemes such as GitHub-Bearer), while rejecting
+// per-request signature/challenge schemes such as Digest, AWS4-HMAC-SHA256,
+// SAPISIDHASH, or NTLM. The returned scheme is lower-case.
 func AuthorizationCredential(value string) (scheme, token string, ok bool) {
 	value = strings.TrimSpace(value)
 	scheme, token, ok = strings.Cut(value, " ")
@@ -385,21 +423,29 @@ func AuthorizationCredential(value string) (scheme, token string, ok bool) {
 	}
 	scheme = strings.ToLower(strings.TrimSpace(scheme))
 	token = strings.TrimSpace(token)
+	if !validAuthSchemeName(scheme) || nonReplayableAuthSchemes[scheme] {
+		return "", "", false
+	}
 	if token == "" || strings.ContainsAny(token, "\t\r\n") {
 		return "", "", false
 	}
 	switch scheme {
-	case "bearer", "token", "apikey", "api-key", "basic", "oauth", "oauth2":
+	case "bearer", "github-bearer", "token", "apikey", "api-key", "basic", "oauth", "oauth2", "pat", "jwt":
+		return scheme, token, true
+	}
+	// Accept custom opaque-token schemes (single whitespace-free credential,
+	// not key=value signature parameter lists like Digest/AWS4/OAuth1).
+	if len(token) >= 8 && !strings.ContainsAny(token, " ,") && !strings.Contains(token, "=") {
 		return scheme, token, true
 	}
 	return "", "", false
 }
 
 // BearerToken extracts the credential from an Authorization value when it
-// uses the Bearer scheme. Other schemes are not selected as bearer tokens.
+// uses Bearer or a Bearer-compatible token scheme (e.g. GitHub-Bearer).
 func BearerToken(authorization string) (string, bool) {
 	scheme, token, ok := strings.Cut(strings.TrimSpace(authorization), " ")
-	if !ok || !strings.EqualFold(scheme, "Bearer") {
+	if !ok || (!strings.EqualFold(scheme, "Bearer") && !strings.EqualFold(scheme, "GitHub-Bearer")) {
 		return "", false
 	}
 	token = strings.TrimSpace(token)
@@ -407,6 +453,82 @@ func BearerToken(authorization string) (string, bool) {
 		return "", false
 	}
 	return token, true
+}
+
+// defaultNoiseCookies lists well-known analytics, telemetry, marketing/UTM,
+// CSRF, consent, and UI preference cookies that never authenticate a session
+// on their own.
+var defaultNoiseCookies = map[string]bool{
+	// Analytics & marketing
+	"_ga": true, "_gid": true, "_gat": true, "_gcl_au": true, "_gcl_aw": true, "_gcl_dc": true,
+	"_fbp": true, "_fbc": true, "_clck": true, "_clsk": true, "_octo": true,
+	"__utma": true, "__utmb": true, "__utmc": true, "__utmt": true, "__utmz": true,
+	"install_utm": true, "_ym_uid": true, "_ym_d": true, "_ym_isad": true,
+	"_uetsid": true, "_uetvid": true, "ajs_anonymous_id": true, "ajs_user_id": true,
+	// CSRF & anti-XSRF
+	"csrf": true, "csrf_token": true, "_csrf": true, "xsrf-token": true, "xsrf_token": true,
+	"csrftoken": true, "__requestverificationtoken": true,
+	// UI preferences, locale, consent & telemetry hints
+	"theme": true, "lang": true, "locale": true, "i18n": true,
+	"consent": true, "cookieconsent": true, "cookie_consent": true,
+	"preferences": true, "timezone": true, "tz": true,
+	"color_mode": true, "preferred_color_mode": true, "cpu_bucket": true,
+	"ui_eligible": true, "logged_in": true, "dotcom_user": true,
+	"has_recent_activity": true, "last_write_ms": true, "__host-ghlw": true,
+	"search_samesite": true, "otz": true, "aec": true, "socs": true,
+}
+
+// IsNoiseCookie reports whether cookie name is a known analytics, marketing,
+// CSRF, or UI-preference noise cookie that should be excluded from vault
+// credential extraction.
+func IsNoiseCookie(name string) bool {
+	n := strings.ToLower(strings.TrimSpace(name))
+	if n == "" {
+		return true
+	}
+	if defaultNoiseCookies[n] {
+		return true
+	}
+	for _, prefix := range []string{
+		"_ga_", "__utm", "utm_", "_hj", "_ym_", "_dd_s", "_pk_id", "_pk_ses",
+		"amplitude_id", "intercom-device-id",
+	} {
+		if strings.HasPrefix(n, prefix) {
+			return true
+		}
+	}
+	return strings.HasSuffix(n, "_utm")
+}
+
+// volatileCookies lists auxiliary cookies that sites rotate on every response
+// (flash state, anti-hijacking counters, load-balancer stickiness, bot-check
+// tokens). They are preserved in the sealed cookie jar when accompanied by a
+// real session cookie, but are excluded from stable session-identity anchors
+// and never trigger version-thrashing or standalone unauthenticated capture.
+var volatileCookies = map[string]bool{
+	"_gh_sess":         true,
+	"sidcc":            true,
+	"__secure-1psidcc": true,
+	"__secure-3psidcc": true,
+	"__secure-1psidts": true,
+	"__secure-3psidts": true,
+	"__cf_bm":          true,
+	"cf_clearance":     true,
+	"awsalb":           true,
+	"awsalbcors":       true,
+}
+
+// IsVolatileCookie reports whether name is a known high-frequency rolling
+// auxiliary cookie rather than a stable session identifier.
+func IsVolatileCookie(name string) bool {
+	n := strings.ToLower(strings.TrimSpace(name))
+	if n == "" {
+		return false
+	}
+	if volatileCookies[n] {
+		return true
+	}
+	return strings.HasPrefix(n, "bigipserver")
 }
 
 // IdentityKey groups rotated material of the same session. A JWT with a

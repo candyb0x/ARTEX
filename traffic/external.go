@@ -45,10 +45,7 @@ func (t *Traffic) RecordRedactedExchange(e ExternalExchange, taskID string) (str
 	}
 	u, err := url.Parse(e.URL)
 	if err != nil || u.Host == "" {
-		if t.metadataOnly.Load() {
-			return "", fmt.Errorf("invalid exchange URL")
-		}
-		return "", fmt.Errorf("invalid url %q", e.URL)
+		return "", fmt.Errorf("invalid exchange URL")
 	}
 	if t.metadataOnly.Load() {
 		u = metadataURL(u)
@@ -60,10 +57,10 @@ func (t *Traffic) RecordRedactedExchange(e ExternalExchange, taskID string) (str
 	}
 	method := strings.ToUpper(strings.TrimSpace(e.Method))
 	if method == "" {
-		return "", fmt.Errorf("empty method for %q", e.URL)
+		return "", fmt.Errorf("empty exchange method")
 	}
 	if !httpguts.ValidHeaderFieldName(method) {
-		return "", fmt.Errorf("invalid method %q", e.Method)
+		return "", fmt.Errorf("invalid exchange method")
 	}
 	if err := validateExternalHeaders(e.RequestHeaders); err != nil {
 		return "", err
@@ -95,7 +92,7 @@ func (t *Traffic) RecordRedactedExchange(e ExternalExchange, taskID string) (str
 	id := t.newExchangeID(now)
 
 	if err := t.insertExchangeForTask(id, now.Unix(), host, method, db.TemplatePath(u.EscapedPath()), u.String(), status, respCT, len(e.RequestBody), len(e.ResponseBody), reqHead, reqB, respHead, respB, taskID); err != nil {
-		slog.Error("[traffic] failed to ingest external exchange", "url", u.String(), "err", err)
+		slog.Error("[traffic] failed to ingest external exchange", "host", host, "reason", trafficLogReason(err))
 		return "", err
 	}
 	return id, nil

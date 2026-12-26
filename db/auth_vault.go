@@ -239,6 +239,11 @@ func (d *DB) SweepVault(ctx context.Context) error {
 		`DELETE FROM auth_run_leases WHERE revoked_at IS NOT NULL OR lease_until<=now()`,
 		`DELETE FROM auth_request_log WHERE created_at<now()-interval '24 hours'`,
 		`DELETE FROM auth_session_events WHERE occurred_at<now()-interval '30 days'`,
+		`DELETE FROM auth_vault_cookie_anchors a USING auth_vault_entries e, auth_vault_versions v
+ WHERE a.entry_id=e.id AND v.entry_id=e.id AND v.version=e.current_version AND v.revoked_at IS NOT NULL`,
+		`DELETE FROM auth_vault_entry_fingerprints fp USING auth_vault_entries e, auth_vault_versions v
+ WHERE fp.entry_id=e.id AND v.entry_id=e.id AND v.version=e.current_version
+ AND v.revoked_at IS NOT NULL AND v.revoked_at<now()-interval '30 days'`,
 		`DELETE FROM auth_observations WHERE observed_at<=now()-interval '24 hours'`,
 	} {
 		if _, err := tx.ExecContext(ctx, q); err != nil {

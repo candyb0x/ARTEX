@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	av "github.com/Autumn-27/artex/internal/authvault"
 	"github.com/google/uuid"
 )
 
@@ -307,5 +308,94 @@ func TestVaultLoginExpiresDuringEnrollment(t *testing.T) {
 	var count int
 	if err := tx.QueryRow("SELECT count(*) FROM auth_vault_entries").Scan(&count); err != nil || count != 0 {
 		t.Fatal("late enrollment wrote an entry", err)
+	}
+}
+
+func TestMergeCookiePayloadsDedupAndMultiAccount(t *testing.T) {
+	box := activeSecretBox.Load()
+	if box == nil {
+		t.Fatal("expected test secret box initialized")
+	}
+	// 1. Anchor HMAC must be origin-scoped, deterministic, and never echo raw cookie value.
+	h1, err := box.cookieAnchorHMAC("https://github.com", "user_session", "alice_secret_val")
+	if err != nil || h1 == "" || strings.Contains(h1, "alice_secret_val") {
+		t.Fatalf("bad cookieAnchorHMAC: %q err=%v", h1, err)
+	}
+	h2, _ := box.cookieAnchorHMAC("https://other.test", "user_session", "alice_secret_val")
+	if h1 == h2 {
+		t.Fatal("cookieAnchorHMAC must be scoped by origin")
+	}
+
+	// 2. GitHub rolling _gh_sess: stableSame>=1, stableDiff==0, volatileDiff==1, richer attributes preserved.
+	existing := av.CredentialPayload{
+		Origin:   "https://github.com",
+		AuthKind: av.AuthCookie,
+		Cookies: []av.CredentialCookie{
+			{Name: "user_session", Value: "alice_sess", Secure: true, HTTPOnly: true, Path: "/"},
+			{Name: "_device_id", Value: "dev_1", Path: "/"},
+			{Name: "_gh_sess", Value: "flash_1", Secure: true, HTTPOnly: true, Path: "/"},
+		},
+	}
+	rolling := av.CredentialPayload{
+		Origin:   "https://github.com",
+		AuthKind: av.AuthCookie,
+		Cookies: []av.CredentialCookie{
+			{Name: "user_session", Value: "alice_sess", Path: "/"},
+			{Name: "_device_id", Value: "dev_1", Path: "/"},
+			{Name: "_gh_sess", Value: "flash_2", Path: "/"},
+		},
+	}
+	merged, stableSame, stableDiff, volatileDiff := mergeCookiePayloads(existing, rolling)
+	if stableSame != 2 || stableDiff != 0 || volatileDiff != 1 {
+		t.Fatalf("unexpected GitHub merge counts: stableSame=%d stableDiff=%d volatileDiff=%d", stableSame, stableDiff, volatileDiff)
+	}
+	byName := map[string]av.CredentialCookie{}
+	for _, c := range merged.Cookies {
+		byName[c.Name] = c
+	}
+	if !byName["user_session"].HTTPOnly || !byName["user_session"].Secure || byName["_gh_sess"].Value != "flash_2" {
+		t.Fatalf("merge lost attributes or failed to update volatile cookie: %+v", byName)
+	}
+
+	// 3. Multi-account isolation: Bob shares _device_id but has a different user_session -> stableDiff==1 -> MUST NOT MERGE!
+	bob := av.CredentialPayload{
+		Origin:   "https://github.com",
+		AuthKind: av.AuthCookie,
+		Cookies: []av.CredentialCookie{
+			{Name: "user_session", Value: "bob_sess", Path: "/"},
+			{Name: "_device_id", Value: "dev_1", Path: "/"},
+			{Name: "_gh_sess", Value: "bob_flash", Path: "/"},
+		},
+	}
+	_, bobSame, bobDiff, _ := mergeCookiePayloads(existing, bob)
+	if bobSame != 1 || bobDiff != 1 {
+		t.Fatalf("expected multi-account conflict stableDiff=1, got same=%d diff=%d", bobSame, bobDiff)
+	}
+
+	// 4. Google 5-cookie SameSite=None subset must preserve the fuller existing jar without downgrading.
+	googleFull := av.CredentialPayload{
+		Origin:   "https://www.google.com",
+		AuthKind: av.AuthCookie,
+		Cookies: []av.CredentialCookie{
+			{Name: "SID", Value: "sid1"},
+			{Name: "HSID", Value: "hsid1"},
+			{Name: "NID", Value: "nid1"},
+			{Name: "__Secure-3PSID", Value: "3psid1"},
+			{Name: "SIDCC", Value: "cc1"},
+			{Name: "__Secure-3PSIDCC", Value: "3pcc1"},
+		},
+	}
+	googleSubset := av.CredentialPayload{
+		Origin:   "https://www.google.com",
+		AuthKind: av.AuthCookie,
+		Cookies: []av.CredentialCookie{
+			{Name: "NID", Value: "nid1"},
+			{Name: "__Secure-3PSID", Value: "3psid1"},
+			{Name: "__Secure-3PSIDCC", Value: "3pcc2"},
+		},
+	}
+	gMerged, gSame, gDiff, gVol := mergeCookiePayloads(googleFull, googleSubset)
+	if gSame != 2 || gDiff != 0 || gVol != 1 || len(gMerged.Cookies) != 6 {
+		t.Fatalf("Google subset merge failed: same=%d diff=%d vol=%d len=%d", gSame, gDiff, gVol, len(gMerged.Cookies))
 	}
 }

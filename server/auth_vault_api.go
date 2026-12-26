@@ -606,15 +606,20 @@ func (v *vaultService) bindings(ctx context.Context, tx *sql.Tx, t av.Task, now 
 // This is distinct from a task-specific denial.
 type vaultEntryView struct {
 	av.Entry
-	CanBind     *bool `json:"can_bind"`
-	LinkedTasks int   `json:"linked_tasks"`
+	CanBind           *bool `json:"can_bind"`
+	LinkedTasks       int   `json:"linked_tasks"`
+	HasVerifyContract *bool `json:"has_verify_contract,omitempty"`
 }
 
 func (c *vaultCall) entryViews(entries []av.Entry) ([]vaultEntryView, error) {
 	counts := make(map[string]int)
 	linked := make(map[string]bool)
 	ids := make([]string, 0, len(entries))
+	hasLive := false
 	for _, e := range entries {
+		if e.Live() {
+			hasLive = true
+		}
 		if e.EndedAt == nil {
 			ids = append(ids, e.ID)
 		}
@@ -642,6 +647,43 @@ func (c *vaultCall) entryViews(entries []av.Entry) ([]vaultEntryView, error) {
 			return nil, err
 		}
 	}
+	type verifyContractScope struct {
+		origin   string
+		host     string
+		hostOnly bool
+	}
+	var contracts []verifyContractScope
+	if hasLive && c.user > 0 {
+		rows, err := c.tx.QueryContext(c.ctx, `SELECT origin,host,host_only
+ FROM auth_vault_origins WHERE owner_user_id=$1 AND verify_url<>''`, c.user)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var vc verifyContractScope
+			if err := rows.Scan(&vc.origin, &vc.host, &vc.hostOnly); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			contracts = append(contracts, vc)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+	matchesContract := func(e av.Entry) bool {
+		for _, vc := range contracts {
+			if vc.hostOnly && vc.host == e.Host {
+				return true
+			}
+			if !vc.hostOnly && vc.origin == e.Origin {
+				return true
+			}
+		}
+		return false
+	}
 	out := make([]vaultEntryView, 0, len(entries))
 	for _, e := range entries {
 		e.Project(c.task, c.now)
@@ -663,7 +705,12 @@ func (c *vaultCall) entryViews(entries []av.Entry) ([]vaultEntryView, error) {
 			}
 			eligible = &e.CanBind
 		}
-		out = append(out, vaultEntryView{Entry: e, CanBind: eligible, LinkedTasks: counts[e.ID]})
+		var hasContract *bool
+		if e.Live() {
+			hc := matchesContract(e)
+			hasContract = &hc
+		}
+		out = append(out, vaultEntryView{Entry: e, CanBind: eligible, LinkedTasks: counts[e.ID], HasVerifyContract: hasContract})
 	}
 	return out, nil
 }

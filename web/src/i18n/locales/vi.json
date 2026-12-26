@@ -3111,5 +3111,11 @@
   "The list may be out of date. Your draft is preserved.": "Danh sách có thể đã lỗi thời. Bản nháp của bạn được giữ lại.",
   "The rule changed on the server. Your draft is based on an older version.": "Quy tắc trên máy chủ đã thay đổi. Bản nháp của bạn dựa trên phiên bản cũ hơn.",
   "This rule was removed. Your draft is still available.": "Quy tắc này đã bị xóa. Bản nháp của bạn vẫn còn.",
-  "Discard draft and load latest version": "Bỏ bản nháp và tải phiên bản mới nhất"
+  "Discard draft and load latest version": "Bỏ bản nháp và tải phiên bản mới nhất",
+  "Filter loaded history by origin or host": "Lọc lịch sử đã tải theo nguồn hoặc máy chủ",
+  "Filter loaded sessions by origin or host": "Lọc các phiên đã tải theo nguồn hoặc máy chủ",
+  "Verification & extraction rules": "Quy tắc xác minh và trích xuất",
+  "Optional per-origin rules for verification URLs, custom auth headers, and ignored cookies. Default capture-all still applies.": "Quy tắc tùy chọn theo nguồn cho URL xác minh, tiêu đề xác thực tùy chỉnh và cookie bỏ qua. Cơ chế thu thập mặc định toàn bộ vẫn được áp dụng.",
+  "Configure a verification URL for this origin first": "Hãy cấu hình URL xác minh cho nguồn này trước",
+  "No verification URL": "Chưa có URL xác minh"
 }

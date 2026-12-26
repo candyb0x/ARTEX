@@ -3111,5 +3111,11 @@
   "The list may be out of date. Your draft is preserved.": "La liste n’est peut-être plus à jour. Votre brouillon est conservé.",
   "The rule changed on the server. Your draft is based on an older version.": "La règle a été modifiée sur le serveur. Votre brouillon repose sur une version antérieure.",
   "This rule was removed. Your draft is still available.": "Cette règle a été supprimée. Votre brouillon reste disponible.",
-  "Discard draft and load latest version": "Abandonner le brouillon et charger la dernière version"
+  "Discard draft and load latest version": "Abandonner le brouillon et charger la dernière version",
+  "Filter loaded history by origin or host": "Filtrer l’historique chargé par origine ou par hôte",
+  "Filter loaded sessions by origin or host": "Filtrer les sessions chargées par origine ou par hôte",
+  "Verification & extraction rules": "Règles de vérification et d’extraction",
+  "Optional per-origin rules for verification URLs, custom auth headers, and ignored cookies. Default capture-all still applies.": "Règles facultatives par origine pour les URL de vérification, les en-têtes d’authentification personnalisés et les cookies ignorés. La capture globale par défaut reste active.",
+  "Configure a verification URL for this origin first": "Configurez d’abord une URL de vérification pour cette origine",
+  "No verification URL": "Aucune URL de vérification"
 }

@@ -257,7 +257,9 @@ func (t *Traffic) takeFlowTaskID(f *mproxy.Flow) string {
 // recorded (transport error, streamed large response, incomplete flow).
 func (t *Traffic) forgetFlowTask(f *mproxy.Flow) {
 	if f != nil {
-		t.flowTasks.Delete(keyOf(f))
+		k := keyOf(f)
+		t.flowTasks.Delete(k)
+		t.flowExchangeIDs.Delete(k)
 	}
 }
 

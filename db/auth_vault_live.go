@@ -109,6 +109,40 @@ func (b *secretBox) credentialFingerprint(p av.CredentialPayload) (string, error
 	return hex.EncodeToString(mac.Sum(nil)), nil
 }
 
+// cookieAnchorHMAC computes an irreversible server-keyed digest of one cookie
+// name=value pair scoped to origin so session merging and logout invalidation
+// can match active entries in SQL without storing plaintext values.
+func (b *secretBox) cookieAnchorHMAC(origin, name, value string) (string, error) {
+	if b == nil || len(b.vaultFingerprintKey) == 0 {
+		return "", errNoSecretKey
+	}
+	mac := hmac.New(sha256.New, b.vaultFingerprintKey)
+	_, _ = mac.Write([]byte("cookie\n"))
+	_, _ = mac.Write([]byte(origin))
+	_, _ = mac.Write([]byte("\n"))
+	_, _ = mac.Write([]byte(name))
+	_, _ = mac.Write([]byte("="))
+	_, _ = mac.Write([]byte(value))
+	return hex.EncodeToString(mac.Sum(nil)), nil
+}
+
+// VaultCookieAnchor is an irreversible digest of one cookie component used for
+// session deduplication and logout/401 invalidation matching.
+type VaultCookieAnchor struct {
+	Name      string
+	ValueHMAC string
+	Volatile  bool
+}
+
+// VaultCookieAnchorHMAC computes the server-keyed digest for a single cookie.
+func VaultCookieAnchorHMAC(origin, name, value string) (string, error) {
+	box := activeSecretBox.Load()
+	if box == nil {
+		return "", errNoSecretKey
+	}
+	return box.cookieAnchorHMAC(origin, name, value)
+}
+
 // VaultFingerprint computes the current server-keyed fingerprint of a payload.
 func VaultFingerprint(p av.CredentialPayload) (string, error) {
 	box := activeSecretBox.Load()
@@ -225,7 +259,7 @@ type VaultIngestInput struct {
 type VaultIngestResult struct {
 	EntryID   string
 	Version   int64
-	Action    string // created | rotated | deduplicated | ignored
+	Action    string // created | rotated | refreshed | deduplicated | ignored
 	State     string
 	ExpiresAt time.Time
 }
@@ -242,9 +276,174 @@ func sealLiveEnvelope(box *secretBox, versionID, entryID string, version, owner 
 	return box.sealCredential(row, string(raw))
 }
 
-// IngestVaultCredential stores (or deduplicates/rotates) one live credential
-// inside the caller's transaction. All lookups are serialized per origin with
-// a transaction-scoped advisory lock.
+func recordEntryFingerprint(ctx context.Context, tx *sql.Tx, owner int64, origin, fp, entryID string, version int64) error {
+	if owner <= 0 || origin == "" || fp == "" || entryID == "" || version <= 0 {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, `INSERT INTO auth_vault_entry_fingerprints(owner_user_id,origin,fingerprint,entry_id,material_version)
+ VALUES($1,$2,$3,$4,$5)
+ ON CONFLICT (owner_user_id,origin,fingerprint) DO UPDATE
+ SET material_version=GREATEST(auth_vault_entry_fingerprints.material_version,EXCLUDED.material_version)
+ WHERE auth_vault_entry_fingerprints.entry_id=EXCLUDED.entry_id`, owner, origin, fp, entryID, version)
+	return err
+}
+
+func replaceCookieAnchors(ctx context.Context, tx *sql.Tx, box *secretBox, entryID string, owner int64, origin string, cookies []av.CredentialCookie) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM auth_vault_cookie_anchors WHERE entry_id=$1`, entryID); err != nil {
+		return err
+	}
+	seen := map[string]bool{}
+	for _, c := range cookies {
+		if c.Name == "" || c.Value == "" || seen[c.Name] {
+			continue
+		}
+		seen[c.Name] = true
+		digest, err := box.cookieAnchorHMAC(origin, c.Name, c.Value)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO auth_vault_cookie_anchors(entry_id,owner_user_id,origin,cookie_name,value_hmac,is_volatile)
+ VALUES($1,$2,$3,$4,$5,$6)
+ ON CONFLICT (entry_id,cookie_name) DO UPDATE SET value_hmac=EXCLUDED.value_hmac,is_volatile=EXCLUDED.is_volatile`,
+			entryID, owner, origin, c.Name, digest, av.IsVolatileCookie(c.Name)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func stringMapsEqual(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if b[k] != v {
+			return false
+		}
+	}
+	return true
+}
+
+func cookieHasRichAttrs(c av.CredentialCookie) bool {
+	return c.Domain != "" || c.Secure || c.HTTPOnly || c.SameSite != "" || c.MaxAge > 0 || (c.Expires != nil && !c.Expires.IsZero()) || (c.Path != "" && c.Path != "/")
+}
+
+func mergeCookiePayloads(existing, incoming av.CredentialPayload) (merged av.CredentialPayload, stableSame, stableDiff, volatileDiff int) {
+	exMap := make(map[string]av.CredentialCookie, len(existing.Cookies))
+	for _, c := range existing.Cookies {
+		exMap[c.Name] = c
+	}
+	incMap := make(map[string]av.CredentialCookie, len(incoming.Cookies))
+	for _, c := range incoming.Cookies {
+		incMap[c.Name] = c
+	}
+	for name, inc := range incMap {
+		ex, ok := exMap[name]
+		if !ok {
+			continue
+		}
+		vol := av.IsVolatileCookie(name)
+		if ex.Value == inc.Value {
+			if !vol {
+				stableSame++
+			}
+		} else {
+			if vol {
+				volatileDiff++
+			} else {
+				stableDiff++
+			}
+		}
+	}
+	// Preserve richer existing cookies (e.g., from a full same-site request
+	// when a narrower SameSite=None subset arrives) and overlay refreshed values.
+	combined := make(map[string]av.CredentialCookie, len(exMap)+len(incMap))
+	for k, c := range exMap {
+		combined[k] = c
+	}
+	for name, inc := range incMap {
+		if ex, ok := combined[name]; ok {
+			if ex.Value == inc.Value {
+				if cookieHasRichAttrs(inc) || !cookieHasRichAttrs(ex) {
+					combined[name] = inc
+				}
+			} else {
+				next := inc
+				if !cookieHasRichAttrs(next) && cookieHasRichAttrs(ex) {
+					next.Domain = ex.Domain
+					next.Path = ex.Path
+					next.Secure = ex.Secure
+					next.HTTPOnly = ex.HTTPOnly
+					next.SameSite = ex.SameSite
+					next.HostOnly = ex.HostOnly
+				}
+				combined[name] = next
+			}
+		} else {
+			combined[name] = inc
+		}
+	}
+	cookies := make([]av.CredentialCookie, 0, len(combined))
+	for _, c := range combined {
+		cookies = append(cookies, c)
+	}
+	sort.Slice(cookies, func(i, j int) bool {
+		if cookies[i].Name != cookies[j].Name {
+			return cookies[i].Name < cookies[j].Name
+		}
+		return cookies[i].Value < cookies[j].Value
+	})
+	merged = incoming
+	merged.Cookies = cookies
+	if merged.Authorization == "" && existing.Authorization != "" {
+		merged.Authorization = existing.Authorization
+	}
+	if len(merged.Headers) == 0 && len(existing.Headers) > 0 {
+		merged.Headers = make(map[string]string, len(existing.Headers))
+		for k, v := range existing.Headers {
+			merged.Headers[k] = v
+		}
+	}
+	return merged, stableSame, stableDiff, volatileDiff
+}
+
+type activeVaultCandidate struct {
+	entryID       string
+	versionID     string
+	version       int64
+	owner         int64
+	source        int64
+	mode          string
+	state         string
+	authKind      string
+	fingerprint   string
+	expires       time.Time
+	retainUntil   time.Time
+	sealedRef     string
+	supersedeVer  int64
+	matchedBySup  bool
+	matchedByID   bool
+	matchedAnchor bool
+}
+
+func openCandidatePayload(box *secretBox, c activeVaultCandidate) (av.CredentialPayload, bool) {
+	if c.sealedRef == "" || box == nil {
+		return av.CredentialPayload{}, false
+	}
+	plain, err := box.openCredential(vaultMarkerRow{id: c.versionID, entry: c.entryID, version: c.version}, c.sealedRef)
+	if err != nil {
+		return av.CredentialPayload{}, false
+	}
+	var env credentialEnvelope
+	if err := json.Unmarshal([]byte(plain), &env); err != nil || !env.Payload.HasMaterial() {
+		return av.CredentialPayload{}, false
+	}
+	return env.Payload, true
+}
+
+// IngestVaultCredential stores (or deduplicates/refreshes/rotates) one live
+// credential inside the caller's transaction. All lookups are serialized per
+// origin with a transaction-scoped advisory lock.
 func (d *DB) IngestVaultCredential(ctx context.Context, tx *sql.Tx, in VaultIngestInput) (VaultIngestResult, error) {
 	var out VaultIngestResult
 	if in.Owner <= 0 || in.Origin == "" || in.Host == "" || !in.Payload.HasMaterial() {
@@ -287,23 +486,34 @@ func (d *DB) IngestVaultCredential(ctx context.Context, tx *sql.Tx, in VaultInge
 	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('vault-origin:'||($1::bigint)::text||':'||$2,0))`, in.Owner, in.Origin); err != nil {
 		return out, err
 	}
-	// Exact fingerprint: duplicate observations never extend any deadline and
-	// terminated material is never revived.
-	var existingID, existingState string
+
+	// 1. Exact or historical fingerprint lookup: duplicate observations never
+	// extend any deadline, terminated material is never revived, and a late
+	// out-of-order concurrent snapshot never forks or rolls back a newer entry.
+	var existingID, existingState, existingFP string
 	var existingVersion int64
 	var existingRevoked bool
-	err = tx.QueryRowContext(ctx, `SELECT e.id::text,v.version,v.state,v.revoked_at IS NOT NULL
+	err = tx.QueryRowContext(ctx, `SELECT e.id::text,v.version,v.state,v.revoked_at IS NOT NULL,e.fingerprint
  FROM auth_vault_entries e JOIN auth_vault_versions v ON v.entry_id=e.id AND v.version=e.current_version
- WHERE e.owner_user_id=$1 AND e.origin=$2 AND e.fingerprint=$3 AND e.source_kind IN ('proxy','manual')
- ORDER BY e.id LIMIT 1`, in.Owner, in.Origin, fingerprint).
-		Scan(&existingID, &existingVersion, &existingState, &existingRevoked)
+ WHERE e.owner_user_id=$1 AND e.origin=$2 AND e.source_kind IN ('proxy','manual')
+   AND (e.fingerprint=$3 OR EXISTS(
+     SELECT 1 FROM auth_vault_entry_fingerprints fp
+     WHERE fp.owner_user_id=$1 AND fp.origin=$2 AND fp.fingerprint=$3 AND fp.entry_id=e.id
+   ))
+ ORDER BY (e.fingerprint=$3) DESC, e.id LIMIT 1`, in.Owner, in.Origin, fingerprint).
+		Scan(&existingID, &existingVersion, &existingState, &existingRevoked, &existingFP)
 	if err == nil {
 		if existingRevoked || (existingState != "pending" && existingState != "verified" && existingState != "stale" && existingState != "suspended") {
 			return VaultIngestResult{EntryID: existingID, Version: existingVersion, State: existingState, Action: "ignored"}, nil
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE auth_vault_entries SET last_seen_at=GREATEST(COALESCE(last_seen_at,$2),$2),
-   source_ref=CASE WHEN $3<>'' THEN $3 ELSE source_ref END WHERE id=$1`, existingID, at, in.SourceRef); err != nil {
+   source_ref=CASE WHEN $3<>'' AND $4 THEN $3 ELSE source_ref END WHERE id=$1`, existingID, at, in.SourceRef, existingFP == fingerprint); err != nil {
 			return out, err
+		}
+		if in.SupersedesFingerprint != "" && in.SupersedesFingerprint != fingerprint {
+			if err := recordEntryFingerprint(ctx, tx, in.Owner, in.Origin, in.SupersedesFingerprint, existingID, existingVersion); err != nil {
+				return out, err
+			}
 		}
 		return VaultIngestResult{EntryID: existingID, Version: existingVersion, State: existingState, Action: "deduplicated"}, nil
 	}
@@ -311,47 +521,239 @@ func (d *DB) IngestVaultCredential(ctx context.Context, tx *sql.Tx, in VaultInge
 		return out, err
 	}
 
-	// Rotation: an active entry carrying the old fingerprint from the same
-	// exchange, or the same JWT issuer/subject group, receives a new
-	// material_version and the old version is superseded (trigger closes its
-	// bindings and leases).
-	var rotateEntry string
-	var rotateOwner, rotateSource int64
-	var rotateMode string
-	var rotateVersion int64
-	lookupRotation := func(query string, args ...any) error {
-		return tx.QueryRowContext(ctx, query, args...).Scan(&rotateEntry, &rotateVersion, &rotateOwner, &rotateSource, &rotateMode)
+	// 2. Locate an existing active entry belonging to the same logical session:
+	//    (a) SupersedesFingerprint (current OR historical burst fingerprint)
+	//    (b) JWT identityKey (issuer|subject)
+	//    (c) Stable (non-volatile) cookie anchor overlap with zero stable conflicts
+	const candCols = `e.id::text,v.id::text,v.version,e.owner_user_id,COALESCE(e.source_task_id,0),
+ e.custody_mode,v.state,e.auth_kind,e.fingerprint,v.credential_expires_at,v.retain_until,COALESCE(v.sealed_ref,'')`
+
+	var cand *activeVaultCandidate
+	var candPayload av.CredentialPayload
+	var stableSame, stableDiff, volatileDiff int
+
+	scanCand := func(row *sql.Row, extra ...any) (*activeVaultCandidate, error) {
+		var c activeVaultCandidate
+		dest := []any{&c.entryID, &c.versionID, &c.version, &c.owner, &c.source, &c.mode, &c.state, &c.authKind, &c.fingerprint, &c.expires, &c.retainUntil, &c.sealedRef}
+		dest = append(dest, extra...)
+		if err := row.Scan(dest...); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, nil
+			}
+			return nil, err
+		}
+		return &c, nil
 	}
+
 	if in.SupersedesFingerprint != "" && in.SupersedesFingerprint != fingerprint {
-		err = lookupRotation(`SELECT e.id::text,v.version,e.owner_user_id,COALESCE(e.source_task_id,0),e.custody_mode
+		var supVer int64
+		c, err := scanCand(tx.QueryRowContext(ctx, `SELECT `+candCols+`,
+ COALESCE((SELECT fp.material_version FROM auth_vault_entry_fingerprints fp
+   WHERE fp.owner_user_id=$1 AND fp.origin=$2 AND fp.fingerprint=$3 AND fp.entry_id=e.id), v.version)
  FROM auth_vault_entries e JOIN auth_vault_versions v ON v.entry_id=e.id AND v.version=e.current_version
- WHERE e.owner_user_id=$1 AND e.origin=$2 AND e.fingerprint=$3 AND e.source_kind IN ('proxy','manual')
+ WHERE e.owner_user_id=$1 AND e.origin=$2 AND e.source_kind IN ('proxy','manual')
    AND v.revoked_at IS NULL AND v.state IN ('pending','verified','stale','suspended')
- ORDER BY e.id LIMIT 1 FOR UPDATE OF e,v`, in.Owner, in.Origin, in.SupersedesFingerprint)
-		if err != nil && err != sql.ErrNoRows {
+   AND (e.fingerprint=$3 OR EXISTS(
+     SELECT 1 FROM auth_vault_entry_fingerprints fp
+     WHERE fp.owner_user_id=$1 AND fp.origin=$2 AND fp.fingerprint=$3 AND fp.entry_id=e.id
+   ))
+ ORDER BY (e.fingerprint=$3) DESC, e.id LIMIT 1 FOR UPDATE OF e,v`, in.Owner, in.Origin, in.SupersedesFingerprint), &supVer)
+		if err != nil {
 			return out, err
 		}
+		if c != nil {
+			c.supersedeVer = supVer
+			c.matchedBySup = true
+			cand = c
+		}
 	}
-	if rotateEntry == "" && identityKey != "" {
-		err = lookupRotation(`SELECT e.id::text,v.version,e.owner_user_id,COALESCE(e.source_task_id,0),e.custody_mode
+
+	if cand == nil && identityKey != "" {
+		c, err := scanCand(tx.QueryRowContext(ctx, `SELECT `+candCols+`
  FROM auth_vault_entries e JOIN auth_vault_versions v ON v.entry_id=e.id AND v.version=e.current_version
  WHERE e.owner_user_id=$1 AND e.origin=$2 AND e.identity_key=$3 AND e.auth_kind=$4
    AND e.source_kind IN ('proxy','manual') AND v.revoked_at IS NULL
    AND v.state IN ('pending','verified','stale','suspended')
- ORDER BY e.id LIMIT 1 FOR UPDATE OF e,v`, in.Owner, in.Origin, identityKey, in.AuthKind)
-		if err != nil && err != sql.ErrNoRows {
+ ORDER BY e.id LIMIT 1 FOR UPDATE OF e,v`, in.Owner, in.Origin, identityKey, in.AuthKind))
+		if err != nil {
 			return out, err
 		}
+		if c != nil {
+			c.matchedByID = true
+			cand = c
+		}
 	}
-	if rotateEntry != "" {
-		next := rotateVersion + 1
+
+	if cand == nil && len(p.Cookies) > 0 && (in.AuthKind == av.AuthCookie || in.AuthKind == av.AuthComposite) {
+		var anchorNames, anchorHMACs []string
+		for _, c := range p.Cookies {
+			if c.Name == "" || c.Value == "" || av.IsVolatileCookie(c.Name) {
+				continue
+			}
+			h, herr := box.cookieAnchorHMAC(in.Origin, c.Name, c.Value)
+			if herr != nil {
+				return out, herr
+			}
+			anchorNames = append(anchorNames, c.Name)
+			anchorHMACs = append(anchorHMACs, h)
+		}
+		if len(anchorNames) > 0 {
+			rows, err := tx.QueryContext(ctx, `WITH matched AS (
+ SELECT a.entry_id, count(*) AS hits
+ FROM auth_vault_cookie_anchors a
+ JOIN unnest($4::text[], $5::text[]) AS q(cname, vh)
+   ON a.cookie_name=q.cname AND a.value_hmac=q.vh
+ WHERE a.owner_user_id=$1 AND a.origin=$2 AND NOT a.is_volatile
+ GROUP BY a.entry_id
+)
+SELECT `+candCols+`
+FROM matched m
+JOIN auth_vault_entries e ON e.id=m.entry_id
+JOIN auth_vault_versions v ON v.entry_id=e.id AND v.version=e.current_version
+WHERE e.owner_user_id=$1 AND e.origin=$2 AND e.auth_kind=$3
+  AND e.source_kind IN ('proxy','manual') AND v.revoked_at IS NULL
+  AND v.state IN ('pending','verified','stale','suspended')
+ORDER BY m.hits DESC, e.last_seen_at DESC NULLS LAST, e.id
+LIMIT 5 FOR UPDATE OF e,v`, in.Owner, in.Origin, in.AuthKind, anchorNames, anchorHMACs)
+			if err != nil {
+				return out, err
+			}
+			var candidates []activeVaultCandidate
+			for rows.Next() {
+				var c activeVaultCandidate
+				if err := rows.Scan(&c.entryID, &c.versionID, &c.version, &c.owner, &c.source, &c.mode, &c.state, &c.authKind, &c.fingerprint, &c.expires, &c.retainUntil, &c.sealedRef); err != nil {
+					rows.Close()
+					return out, err
+				}
+				candidates = append(candidates, c)
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return out, err
+			}
+			rows.Close()
+			for i := range candidates {
+				existingP, ok := openCandidatePayload(box, candidates[i])
+				if !ok {
+					continue
+				}
+				if existingP.Authorization != p.Authorization || !stringMapsEqual(existingP.Headers, p.Headers) {
+					continue
+				}
+				_, sSame, sDiff, vDiff := mergeCookiePayloads(existingP, p)
+				// Strict multi-account separation: never merge across any
+				// conflicting non-volatile cookie value.
+				if sSame >= 1 && sDiff == 0 {
+					c := candidates[i]
+					c.matchedAnchor = true
+					cand = &c
+					candPayload = existingP
+					stableSame, stableDiff, volatileDiff = sSame, sDiff, vDiff
+					break
+				}
+			}
+		}
+	}
+
+	// 3. Merge, refresh in-place, or rotate the matched entry.
+	if cand != nil {
+		merged := p
+		hasExisting := false
+		if cand.matchedAnchor {
+			hasExisting = true
+		} else if existingP, ok := openCandidatePayload(box, *cand); ok {
+			candPayload = existingP
+			hasExisting = true
+		}
+		if hasExisting && (len(candPayload.Cookies) > 0 || len(p.Cookies) > 0) {
+			merged, stableSame, stableDiff, volatileDiff = mergeCookiePayloads(candPayload, p)
+			merged.Origin = in.Origin
+			merged.AuthKind = in.AuthKind
+			if len(merged.Cookies) > 0 && (merged.Authorization != "" || len(merged.Headers) > 0) {
+				merged.AuthKind = av.AuthComposite
+			}
+			merged.ExtractedAt = at
+			mExp, mKnown, mUnknown, mExpired := credentialExpiry(merged, at)
+			if !mExpired {
+				expires = mExp.UTC().Truncate(time.Microsecond)
+				merged.ExpiresAt, merged.HasUnknownExpiry = mKnown, mUnknown
+			}
+		}
+		mergedFP, err := box.credentialFingerprint(merged)
+		if err != nil {
+			return out, err
+		}
+		// Strict subset or no net change after preserving richer existing cookies:
+		// record the incoming fingerprint so subsequent identical subset requests
+		// short-circuit in step 1 without decrypting.
+		if mergedFP == cand.fingerprint {
+			if _, err := tx.ExecContext(ctx, `UPDATE auth_vault_entries SET last_seen_at=GREATEST(COALESCE(last_seen_at,$2),$2) WHERE id=$1`, cand.entryID, at); err != nil {
+				return out, err
+			}
+			if err := recordEntryFingerprint(ctx, tx, in.Owner, in.Origin, fingerprint, cand.entryID, cand.version); err != nil {
+				return out, err
+			}
+			if in.SupersedesFingerprint != "" {
+				if err := recordEntryFingerprint(ctx, tx, in.Owner, in.Origin, in.SupersedesFingerprint, cand.entryID, cand.version); err != nil {
+					return out, err
+				}
+			}
+			return VaultIngestResult{EntryID: cand.entryID, Version: cand.version, State: cand.state, Action: "deduplicated"}, nil
+		}
+
+		// Lease-friendly in-place refresh when the core session identity is
+		// unchanged (only volatile rolling cookies updated, additive cookies
+		// learned, or a concurrent sibling of an already-rotated burst arrived).
+		sameAuthCore := hasExisting &&
+			cand.authKind == merged.AuthKind &&
+			candPayload.Authorization == merged.Authorization &&
+			stringMapsEqual(candPayload.Headers, merged.Headers)
+		concurrentStaleBurst := cand.matchedBySup && cand.supersedeVer > 0 && cand.supersedeVer < cand.version && stableSame >= 1
+		volatileOrAdditiveOnly := stableDiff == 0 && (volatileDiff > 0 || len(merged.Cookies) > len(candPayload.Cookies))
+		if sameAuthCore && (volatileOrAdditiveOnly || concurrentStaleBurst) {
+			sealed, err := sealLiveEnvelope(box, cand.versionID, cand.entryID, cand.version, cand.owner, cand.mode, cand.source, cand.expires, cand.retainUntil, merged)
+			if err != nil {
+				return out, err
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE auth_vault_versions SET sealed_ref=$2
+ WHERE id=$1 AND revoked_at IS NULL`, cand.versionID, sealed); err != nil {
+				return out, err
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE auth_vault_entries SET fingerprint=$2,
+   last_seen_at=GREATEST(COALESCE(last_seen_at,$3),$3),
+   source_ref=CASE WHEN $4<>'' THEN $4 ELSE source_ref END
+ WHERE id=$1`, cand.entryID, mergedFP, at, in.SourceRef); err != nil {
+				return out, err
+			}
+			if err := recordEntryFingerprint(ctx, tx, in.Owner, in.Origin, mergedFP, cand.entryID, cand.version); err != nil {
+				return out, err
+			}
+			if fingerprint != mergedFP {
+				if err := recordEntryFingerprint(ctx, tx, in.Owner, in.Origin, fingerprint, cand.entryID, cand.version); err != nil {
+					return out, err
+				}
+			}
+			if in.SupersedesFingerprint != "" {
+				if err := recordEntryFingerprint(ctx, tx, in.Owner, in.Origin, in.SupersedesFingerprint, cand.entryID, cand.version); err != nil {
+					return out, err
+				}
+			}
+			if err := replaceCookieAnchors(ctx, tx, box, cand.entryID, in.Owner, in.Origin, merged.Cookies); err != nil {
+				return out, err
+			}
+			return VaultIngestResult{EntryID: cand.entryID, Version: cand.version, State: cand.state, Action: "refreshed", ExpiresAt: cand.expires}, nil
+		}
+
+		// Primary credential rotation: supersede old version (closing active
+		// leases/bindings via trigger) and create next material_version.
+		next := cand.version + 1
 		if _, err := tx.ExecContext(ctx, `UPDATE auth_vault_versions SET state='superseded',revoked_at=clock_timestamp(),
    sealed_ref=NULL,verification_due_at=NULL,epoch=epoch+1
- WHERE entry_id=$1 AND version=$2 AND revoked_at IS NULL`, rotateEntry, rotateVersion); err != nil {
+ WHERE entry_id=$1 AND version=$2 AND revoked_at IS NULL`, cand.entryID, cand.version); err != nil {
 			return out, err
 		}
 		versionID := uuid.NewString()
-		sealed, err := sealLiveEnvelope(box, versionID, rotateEntry, next, rotateOwner, rotateMode, rotateSource, expires, expires, p)
+		sealed, err := sealLiveEnvelope(box, versionID, cand.entryID, next, cand.owner, cand.mode, cand.source, expires, expires, merged)
 		if err != nil {
 			return out, err
 		}
@@ -364,27 +766,43 @@ func (d *DB) IngestVaultCredential(ctx context.Context, tx *sql.Tx, in VaultInge
 			verifiedAt = at
 			dueAt = expires
 			actorRef = in.ActorRef
-			if rotateMode == "reusable" {
+			if cand.mode == "reusable" {
 				reuseApproved = next
 			}
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO auth_vault_versions(id,entry_id,version,state,sealed_ref,verified_at,verification_due_at,credential_expires_at,retain_until)
- VALUES($1,$2,$3,$4,$5,$6,$7,$8,$8)`, versionID, rotateEntry, next, state, sealed, verifiedAt, dueAt, expires); err != nil {
+ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$8)`, versionID, cand.entryID, next, state, sealed, verifiedAt, dueAt, expires); err != nil {
 			return out, err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE auth_vault_entries SET current_version=$2,fingerprint=$3,identity_key=$4,
    auth_kind=$5,source_ref=CASE WHEN $6<>'' THEN $6 ELSE source_ref END,extracted_at=$7,last_seen_at=$7,actor_ref=$8,
    reuse_approved_version=$9 WHERE id=$1`,
-			rotateEntry, next, fingerprint, identityKey, in.AuthKind, in.SourceRef, at, actorRef, reuseApproved); err != nil {
+			cand.entryID, next, mergedFP, identityKey, merged.AuthKind, in.SourceRef, at, actorRef, reuseApproved); err != nil {
 			return out, err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO auth_session_events(entry_id,action,reason) VALUES($1,'rotate','MATERIAL_ROTATED')`, rotateEntry); err != nil {
+		if err := recordEntryFingerprint(ctx, tx, in.Owner, in.Origin, mergedFP, cand.entryID, next); err != nil {
 			return out, err
 		}
-		return VaultIngestResult{EntryID: rotateEntry, Version: next, State: state, Action: "rotated", ExpiresAt: expires}, nil
+		if fingerprint != mergedFP {
+			if err := recordEntryFingerprint(ctx, tx, in.Owner, in.Origin, fingerprint, cand.entryID, next); err != nil {
+				return out, err
+			}
+		}
+		if in.SupersedesFingerprint != "" {
+			if err := recordEntryFingerprint(ctx, tx, in.Owner, in.Origin, in.SupersedesFingerprint, cand.entryID, cand.version); err != nil {
+				return out, err
+			}
+		}
+		if err := replaceCookieAnchors(ctx, tx, box, cand.entryID, in.Owner, in.Origin, merged.Cookies); err != nil {
+			return out, err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO auth_session_events(entry_id,action,reason) VALUES($1,'rotate','MATERIAL_ROTATED')`, cand.entryID); err != nil {
+			return out, err
+		}
+		return VaultIngestResult{EntryID: cand.entryID, Version: next, State: state, Action: "rotated", ExpiresAt: expires}, nil
 	}
 
-	// New entry.
+	// 4. New entry.
 	entryID := uuid.NewString()
 	var sourceTask any
 	if mode == "task_only" {
@@ -420,6 +838,17 @@ func (d *DB) IngestVaultCredential(ctx context.Context, tx *sql.Tx, in VaultInge
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO auth_vault_versions(id,entry_id,version,state,sealed_ref,verified_at,verification_due_at,credential_expires_at,retain_until)
  VALUES($1,$2,1,$3,$4,$5,$6,$7,$7)`, versionID, entryID, state, sealed, verifiedAt, dueAt, expires); err != nil {
+		return out, err
+	}
+	if err := recordEntryFingerprint(ctx, tx, in.Owner, in.Origin, fingerprint, entryID, 1); err != nil {
+		return out, err
+	}
+	if in.SupersedesFingerprint != "" && in.SupersedesFingerprint != fingerprint {
+		if err := recordEntryFingerprint(ctx, tx, in.Owner, in.Origin, in.SupersedesFingerprint, entryID, 1); err != nil {
+			return out, err
+		}
+	}
+	if err := replaceCookieAnchors(ctx, tx, box, entryID, in.Owner, in.Origin, p.Cookies); err != nil {
 		return out, err
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO auth_session_events(entry_id,task_id,action,reason)
@@ -461,13 +890,23 @@ func OpenVaultCredential(ctx context.Context, tx *sql.Tx, e av.Entry, now time.T
 
 // LiveReusableEntries lists verified, reusable live entries matching an
 // optional normalized host/origin. Callers still evaluate task eligibility.
+// When listing without a host/origin filter, entries are ordered round-robin
+// by origin (rank 1 per distinct origin first) so one noisy origin cannot
+// starve other origins out of the 100-row discovery window.
 func LiveReusableEntries(ctx context.Context, tx *sql.Tx, now time.Time, host, origin string) ([]av.Entry, error) {
-	rows, err := tx.QueryContext(ctx, "SELECT "+vaultProjection+vaultSource+`
+	rows, err := tx.QueryContext(ctx, `WITH ranked AS (
+ SELECT e.id,
+   ROW_NUMBER() OVER (PARTITION BY e.origin ORDER BY v.verified_at DESC NULLS LAST, e.last_seen_at DESC NULLS LAST, e.id) AS origin_rank
+ FROM auth_vault_entries e JOIN auth_vault_versions v ON v.entry_id=e.id AND v.version=e.current_version
  WHERE e.source_kind IN ('proxy','manual') AND e.custody_mode='reusable' AND e.reuse_approved_version=v.version
    AND v.revoked_at IS NULL AND v.state='verified' AND v.verification_due_at>$3
    AND v.credential_expires_at>$3 AND v.retain_until>$3
    AND ($1='' OR e.host=$1) AND ($2='' OR e.origin=$2)
- ORDER BY v.verified_at DESC NULLS LAST, e.id LIMIT 100`, host, origin, now)
+)
+SELECT `+vaultProjection+vaultSource+`
+ JOIN ranked r ON r.id=e.id
+ ORDER BY r.origin_rank ASC, v.verified_at DESC NULLS LAST, e.last_seen_at DESC NULLS LAST, e.id
+ LIMIT 100`, host, origin, now)
 	if err != nil {
 		return nil, err
 	}
@@ -1232,12 +1671,29 @@ func RewriteVaultCredentialBinding(ctx context.Context, tx *sql.Tx, e av.Entry, 
 	return n == 1, err
 }
 
+func splitStableAnchors(anchors []VaultCookieAnchor) (names, hmacs []string) {
+	seen := map[string]bool{}
+	for _, a := range anchors {
+		if a.Volatile || a.Name == "" || a.ValueHMAC == "" || seen[a.Name] {
+			continue
+		}
+		seen[a.Name] = true
+		names = append(names, a.Name)
+		hmacs = append(hmacs, a.ValueHMAC)
+	}
+	return names, hmacs
+}
+
 // InvalidateVaultCredentialByFingerprint closes every active live entry whose
-// current material matches the observed (unrevoked) credential, for example
-// after proxy traffic shows the required session cookie being deleted. The
-// existing epoch trigger revokes task bindings and leases.
-func InvalidateVaultCredentialByFingerprint(ctx context.Context, tx *sql.Tx, owner int64, origin, fingerprint, reason string) ([]string, error) {
-	if owner <= 0 || origin == "" || fingerprint == "" {
+// current or historical fingerprint matches the observed credential, or whose
+// stored non-volatile cookie anchors match any explicitly deleted session
+// cookie. The existing epoch trigger revokes task bindings and leases.
+func InvalidateVaultCredentialByFingerprint(ctx context.Context, tx *sql.Tx, owner int64, origin, fingerprint, reason string, deletedAnchors ...VaultCookieAnchor) ([]string, error) {
+	if owner <= 0 || origin == "" {
+		return nil, nil
+	}
+	anchorNames, anchorHMACs := splitStableAnchors(deletedAnchors)
+	if fingerprint == "" && len(anchorNames) == 0 {
 		return nil, nil
 	}
 	if reason == "" {
@@ -1245,10 +1701,22 @@ func InvalidateVaultCredentialByFingerprint(ctx context.Context, tx *sql.Tx, own
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT e.id::text,v.version,v.epoch,v.id::text
  FROM auth_vault_entries e JOIN auth_vault_versions v ON v.entry_id=e.id AND v.version=e.current_version
- WHERE e.owner_user_id=$1 AND e.origin=$2 AND e.fingerprint=$3
+ WHERE e.owner_user_id=$1 AND e.origin=$2
    AND e.source_kind IN ('proxy','manual') AND v.revoked_at IS NULL
    AND v.state IN ('pending','verified','stale','suspended')
- FOR UPDATE OF e,v`, owner, origin, fingerprint)
+   AND (
+     ($3<>'' AND (e.fingerprint=$3 OR EXISTS(
+       SELECT 1 FROM auth_vault_entry_fingerprints fp
+       WHERE fp.owner_user_id=$1 AND fp.origin=$2 AND fp.fingerprint=$3 AND fp.entry_id=e.id
+     )))
+     OR (cardinality($4::text[])>0 AND EXISTS(
+       SELECT 1 FROM auth_vault_cookie_anchors a
+       JOIN unnest($4::text[], $5::text[]) AS q(cname, vh)
+         ON a.cookie_name=q.cname AND a.value_hmac=q.vh
+       WHERE a.entry_id=e.id AND a.owner_user_id=$1 AND a.origin=$2 AND NOT a.is_volatile
+     ))
+   )
+ FOR UPDATE OF e,v`, owner, origin, fingerprint, anchorNames, anchorHMACs)
 	if err != nil {
 		return nil, err
 	}
@@ -1281,6 +1749,9 @@ func InvalidateVaultCredentialByFingerprint(ctx context.Context, tx *sql.Tx, own
 		if n, _ := res.RowsAffected(); n != 1 {
 			continue
 		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM auth_vault_cookie_anchors WHERE entry_id=$1`, t.entry); err != nil {
+			return changed, err
+		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO auth_session_events(entry_id,action,reason)
  VALUES($1,'invalidate',$2)`, t.entry, reason); err != nil {
 			return changed, err
@@ -1291,11 +1762,16 @@ func InvalidateVaultCredentialByFingerprint(ctx context.Context, tx *sql.Tx, own
 }
 
 // StaleVaultCredentialByFingerprint marks active verified live entries matching
-// the observed credential as stale (e.g. after proxy traffic sees 401 or a
+// the observed credential (by current/historical fingerprint or non-conflicting
+// stable cookie anchors) as stale (e.g. after proxy traffic sees 401 or a
 // login redirect) so active task bindings/leases stop using them immediately
 // while preserving the sealed material for re-verification or rotation.
-func StaleVaultCredentialByFingerprint(ctx context.Context, tx *sql.Tx, owner int64, origin, fingerprint, reason string) ([]string, error) {
-	if owner <= 0 || origin == "" || fingerprint == "" {
+func StaleVaultCredentialByFingerprint(ctx context.Context, tx *sql.Tx, owner int64, origin, fingerprint, reason string, reqAnchors ...VaultCookieAnchor) ([]string, error) {
+	if owner <= 0 || origin == "" {
+		return nil, nil
+	}
+	anchorNames, anchorHMACs := splitStableAnchors(reqAnchors)
+	if fingerprint == "" && len(anchorNames) == 0 {
 		return nil, nil
 	}
 	if reason == "" {
@@ -1303,9 +1779,29 @@ func StaleVaultCredentialByFingerprint(ctx context.Context, tx *sql.Tx, owner in
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT e.id::text,v.version,v.epoch
  FROM auth_vault_entries e JOIN auth_vault_versions v ON v.entry_id=e.id AND v.version=e.current_version
- WHERE e.owner_user_id=$1 AND e.origin=$2 AND e.fingerprint=$3
+ WHERE e.owner_user_id=$1 AND e.origin=$2
    AND e.source_kind IN ('proxy','manual') AND v.revoked_at IS NULL AND v.state='verified'
- FOR UPDATE OF e,v`, owner, origin, fingerprint)
+   AND (
+     ($3<>'' AND (e.fingerprint=$3 OR EXISTS(
+       SELECT 1 FROM auth_vault_entry_fingerprints fp
+       WHERE fp.owner_user_id=$1 AND fp.origin=$2 AND fp.fingerprint=$3 AND fp.entry_id=e.id
+     )))
+     OR (cardinality($4::text[])>0 AND e.auth_kind='cookie'
+       AND EXISTS(
+         SELECT 1 FROM auth_vault_cookie_anchors a
+         JOIN unnest($4::text[], $5::text[]) AS q(cname, vh)
+           ON a.cookie_name=q.cname AND a.value_hmac=q.vh
+         WHERE a.entry_id=e.id AND a.owner_user_id=$1 AND a.origin=$2 AND NOT a.is_volatile
+       )
+       AND NOT EXISTS(
+         SELECT 1 FROM auth_vault_cookie_anchors a
+         JOIN unnest($4::text[], $5::text[]) AS q(cname, vh)
+           ON a.cookie_name=q.cname AND a.value_hmac<>q.vh
+         WHERE a.entry_id=e.id AND a.owner_user_id=$1 AND a.origin=$2 AND NOT a.is_volatile
+       )
+     )
+   )
+ FOR UPDATE OF e,v`, owner, origin, fingerprint, anchorNames, anchorHMACs)
 	if err != nil {
 		return nil, err
 	}

@@ -16,27 +16,39 @@ import (
 	"github.com/Autumn-27/artex/traffic"
 )
 
-// defaultIgnoredCookies lists common analytics, preference, consent and CSRF
-// cookies that never identify a session on their own. Operators can add more
-// names through an origin's ignore_cookies contract.
-var defaultIgnoredCookies = map[string]bool{
-	"_ga": true, "_gid": true, "_gat": true, "_gcl_au": true, "_fbp": true, "_fbc": true,
-	"__utma": true, "__utmb": true, "__utmc": true, "__utmt": true, "__utmz": true,
-	"csrf": true, "csrf_token": true, "_csrf": true, "xsrf-token": true, "xsrf_token": true, "csrftoken": true,
-	"theme": true, "lang": true, "locale": true, "i18n": true,
-	"consent": true, "cookieconsent": true, "cookie_consent": true,
-	"preferences": true, "timezone": true, "tz": true,
-}
-
 func ignoredCookie(name string, extra map[string]bool) bool {
 	n := strings.ToLower(strings.TrimSpace(name))
 	if n == "" {
 		return true
 	}
-	if defaultIgnoredCookies[n] || extra[n] {
-		return true
+	return av.IsNoiseCookie(n) || extra[n]
+}
+
+func allVolatileCookies(cookies []av.CredentialCookie) bool {
+	if len(cookies) == 0 {
+		return false
 	}
-	return strings.HasPrefix(n, "_ga_") || strings.HasPrefix(n, "__utm")
+	for _, c := range cookies {
+		if !av.IsVolatileCookie(c.Name) {
+			return false
+		}
+	}
+	return true
+}
+
+func stableCookieAnchors(origin string, cookies []av.CredentialCookie) []db.VaultCookieAnchor {
+	var out []db.VaultCookieAnchor
+	for _, c := range cookies {
+		if c.Name == "" || c.Value == "" || av.IsVolatileCookie(c.Name) {
+			continue
+		}
+		h, err := db.VaultCookieAnchorHMAC(origin, c.Name, c.Value)
+		if err != nil {
+			continue
+		}
+		out = append(out, db.VaultCookieAnchor{Name: c.Name, ValueHMAC: h})
+	}
+	return out
 }
 
 type extractDecision struct {
@@ -551,10 +563,12 @@ type extractCandidate struct {
 }
 
 type exchangeParse struct {
-	candidates  []extractCandidate
-	invalidated []string
-	stale       []string
-	staleReason string
+	candidates     []extractCandidate
+	invalidated    []string
+	deletedCookies []av.CredentialCookie
+	stale          []string
+	staleCookies   []av.CredentialCookie
+	staleReason    string
 }
 
 // parseAuthExchange extracts at most one credential candidate per identity from
@@ -652,7 +666,7 @@ func parseAuthExchange(e traffic.AuthTraffic, cfg ingestConfig, at time.Time) ex
 	requestPayload.AuthKind = classifyAuthKind(requestPayload)
 	var oldFingerprint string
 	if requestPayload.HasMaterial() && requestPayload.AuthKind != "" {
-		if scheme, token, ok := av.AuthorizationCredential(authorization); ok && scheme == "bearer" {
+		if scheme, token, ok := av.AuthorizationCredential(authorization); ok && (scheme == "bearer" || scheme == "github-bearer") {
 			if info, err := av.ParseJWT(token); err == nil && info.Expires != nil && !at.Before(*info.Expires) {
 				requestPayload.Authorization = ""
 				requestPayload.AuthKind = classifyAuthKind(requestPayload)
@@ -665,27 +679,48 @@ func parseAuthExchange(e traffic.AuthTraffic, cfg ingestConfig, at time.Time) ex
 		}
 	}
 	// A logout / session deletion exchange terminates the matching stored
-	// credential and never produces a new candidate.
+	// credential and never produces a new candidate. Ignore deletions of
+	// purely volatile auxiliary cookies when stable session cookies remain.
+	var deletedStable []av.CredentialCookie
+	deletedAny := false
 	for _, c := range reqCookies {
 		if deletions[strings.ToLower(c.Name)] {
-			if oldFingerprint != "" {
-				return exchangeParse{invalidated: []string{oldFingerprint}}
+			deletedAny = true
+			if !av.IsVolatileCookie(c.Name) {
+				deletedStable = append(deletedStable, c)
 			}
-			return exchangeParse{}
 		}
+	}
+	if len(deletedStable) > 0 || (deletedAny && allVolatileCookies(reqCookies)) {
+		if oldFingerprint != "" || len(deletedStable) > 0 {
+			var fps []string
+			if oldFingerprint != "" {
+				fps = []string{oldFingerprint}
+			}
+			return exchangeParse{invalidated: fps, deletedCookies: deletedStable}
+		}
+		return exchangeParse{}
 	}
 	// Unauthorized or login-redirect responses never produce a fresh candidate;
 	// if the request carried an existing credential, mark that entry stale so
 	// agents stop using an expired/rejected session immediately.
 	if e.ResponseStatus == http.StatusUnauthorized {
-		if oldFingerprint != "" {
-			return exchangeParse{stale: []string{oldFingerprint}, staleReason: "AUTHENTICATION_REQUIRED"}
+		if oldFingerprint != "" || len(reqCookies) > 0 {
+			var fps []string
+			if oldFingerprint != "" {
+				fps = []string{oldFingerprint}
+			}
+			return exchangeParse{stale: fps, staleCookies: reqCookies, staleReason: "AUTHENTICATION_REQUIRED"}
 		}
 		return exchangeParse{}
 	}
 	if loginRedirect(e.ResponseStatus, e.ResponseHeader) {
-		if oldFingerprint != "" {
-			return exchangeParse{stale: []string{oldFingerprint}, staleReason: "LOGIN_REDIRECT"}
+		if oldFingerprint != "" || len(reqCookies) > 0 {
+			var fps []string
+			if oldFingerprint != "" {
+				fps = []string{oldFingerprint}
+			}
+			return exchangeParse{stale: fps, staleCookies: reqCookies, staleReason: "LOGIN_REDIRECT"}
 		}
 		return exchangeParse{}
 	}
@@ -698,6 +733,9 @@ func parseAuthExchange(e traffic.AuthTraffic, cfg ingestConfig, at time.Time) ex
 		cookies := make([]av.CredentialCookie, 0, len(responseByName))
 		for _, c := range responseByName {
 			cookies = append(cookies, c)
+		}
+		if allVolatileCookies(cookies) {
+			return exchangeParse{}
 		}
 		sort.Slice(cookies, func(i, j int) bool { return cookieLess(cookies[i], cookies[j]) })
 		payload := av.CredentialPayload{Origin: origin, AuthKind: av.AuthCookie, Cookies: cookies, ExtractedAt: at}
@@ -731,6 +769,11 @@ func parseAuthExchange(e traffic.AuthTraffic, cfg ingestConfig, at time.Time) ex
 	if payload.AuthKind == "" {
 		return exchangeParse{}
 	}
+	// Do not ingest cookie-only traffic whose cookies are exclusively known
+	// rolling/auxiliary cookies (e.g., anonymous _gh_sess, __cf_bm, AWSALB).
+	if payload.AuthKind == av.AuthCookie && allVolatileCookies(payload.Cookies) {
+		return exchangeParse{}
+	}
 	// An expired JWT that was cleared above may leave only headers; keep the
 	// rewritten payload rather than the original request.
 	payload.Authorization = requestPayload.Authorization
@@ -753,7 +796,7 @@ func classifyAuthKind(p av.CredentialPayload) string {
 		if !ok {
 			return ""
 		}
-		if scheme == "bearer" {
+		if scheme == "bearer" || scheme == "github-bearer" {
 			if _, err := av.ParseJWT(token); err == nil {
 				return av.AuthJWT
 			}
@@ -816,30 +859,44 @@ func (v *vaultService) ingestExchange(ctx context.Context, e traffic.AuthTraffic
 	exchangeActive := e.ResponseStatus >= 200 && e.ResponseStatus < 400 && !loginRedirect(e.ResponseStatus, e.ResponseHeader)
 	for _, cfg := range configs {
 		parsed := parseAuthExchange(e, cfg, at)
-		for _, fp := range parsed.invalidated {
-			tx, err := v.pg.BeginTx(ctx, nil)
-			if err != nil {
-				return err
+		deletedAnchors := stableCookieAnchors(origin, parsed.deletedCookies)
+		if len(parsed.invalidated) > 0 || len(deletedAnchors) > 0 {
+			fps := parsed.invalidated
+			if len(fps) == 0 {
+				fps = []string{""}
 			}
-			if _, err := db.InvalidateVaultCredentialByFingerprint(ctx, tx, cfg.owner, origin, fp, "SESSION_CLEARED"); err != nil {
-				_ = tx.Rollback()
-				return err
-			}
-			if err := tx.Commit(); err != nil {
-				return err
+			for _, fp := range fps {
+				tx, err := v.pg.BeginTx(ctx, nil)
+				if err != nil {
+					return err
+				}
+				if _, err := db.InvalidateVaultCredentialByFingerprint(ctx, tx, cfg.owner, origin, fp, "SESSION_CLEARED", deletedAnchors...); err != nil {
+					_ = tx.Rollback()
+					return err
+				}
+				if err := tx.Commit(); err != nil {
+					return err
+				}
 			}
 		}
-		for _, fp := range parsed.stale {
-			tx, err := v.pg.BeginTx(ctx, nil)
-			if err != nil {
-				return err
+		staleAnchors := stableCookieAnchors(origin, parsed.staleCookies)
+		if len(parsed.stale) > 0 || len(staleAnchors) > 0 {
+			fps := parsed.stale
+			if len(fps) == 0 {
+				fps = []string{""}
 			}
-			if _, err := db.StaleVaultCredentialByFingerprint(ctx, tx, cfg.owner, origin, fp, parsed.staleReason); err != nil {
-				_ = tx.Rollback()
-				return err
-			}
-			if err := tx.Commit(); err != nil {
-				return err
+			for _, fp := range fps {
+				tx, err := v.pg.BeginTx(ctx, nil)
+				if err != nil {
+					return err
+				}
+				if _, err := db.StaleVaultCredentialByFingerprint(ctx, tx, cfg.owner, origin, fp, parsed.staleReason, staleAnchors...); err != nil {
+					_ = tx.Rollback()
+					return err
+				}
+				if err := tx.Commit(); err != nil {
+					return err
+				}
 			}
 		}
 		for _, cand := range parsed.candidates {

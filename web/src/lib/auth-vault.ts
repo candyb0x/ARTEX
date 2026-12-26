@@ -29,6 +29,7 @@ export type VaultEntry = {
   extracted_at?: string;
   last_seen_at?: string;
   reuse_review_required?: boolean;
+  has_verify_contract?: boolean;
   label?: string;
   live?: boolean;
 };
@@ -453,7 +454,7 @@ export async function saveVaultOrigin(input: VaultOriginInput, existing?: VaultO
     verify_ttl_seconds: input.verify_ttl_seconds,
     auto_verify: input.auto_verify,
   };
-  return http<VaultOrigin | { origin?: VaultOrigin }>(path, {
+  return http<{ ok?: boolean; origin?: VaultOrigin }>(path, {
     method: existing ? "PUT" : "POST",
     signal,
     headers,
@@ -462,7 +463,7 @@ export async function saveVaultOrigin(input: VaultOriginInput, existing?: VaultO
 }
 
 export async function deleteVaultOrigin(origin: VaultOrigin, signal?: AbortSignal) {
-  return http<unknown>(`/auth-vault/origins/${encodeURIComponent(origin.id)}`, {
+  return http<{ ok?: boolean }>(`/auth-vault/origins/${encodeURIComponent(origin.id)}`, {
     method: "DELETE",
     signal,
     headers: { "Idempotency-Key": idempotencyKey(), "If-Match": String(origin.revision) },

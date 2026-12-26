@@ -18,7 +18,7 @@ import (
 const authVaultNotice = "\n\nProtected test identities are local simulations. Use only this task's approved aliases and operations. Identity tools send no target requests. Never interpret simulated results as real authentication or evidence of permissions. Stop on refusal. Do not look for raw credentials, traffic or alternate channels."
 
 // liveAuthVaultNotice applies to Workers when the vault holds protected live credentials.
-const liveAuthVaultNotice = "\n\nOnly approved read operations (GET/HEAD) are allowed. Do not submit credentials, write requests or request bodies. Response content is withheld. Stop on refusal."
+const liveAuthVaultNotice = "\n\nA protected authentication session vault is available for this task. Use list_auth_sessions (optionally with host or origin) to inspect bound sessions and verified reusable entries, acquire_auth_session to request a session for an in-scope host, and managed_http_request to send controlled authenticated HTTP requests with server-injected credentials. Credentials are never shown to you: never ask for, print or search for raw cookies or tokens. Stop on refusal or when a session becomes unusable."
 
 // liveStrictAuthVaultNotice applies in live_strict zero-trace mode.
 const liveStrictAuthVaultNotice = "\n\nA strict protected authentication session vault is available for this task. Use list_auth_sessions (optionally with host or origin) to see bound sessions and verified reusable entries, acquire_auth_session to request a session for a host in the approved task scope, and managed_http_request (GET/HEAD only, status-only receipts) to make a controlled authenticated request. Credentials are injected by the server and never shown to you: never ask for, print or search for raw cookies or tokens. Respect refusals and scope limits; stop when a session is unusable."
@@ -530,13 +530,26 @@ func authVaultTools(ctx context.Context, agentKey string, tools []actool.CoreToo
 		})
 	out = append(out, acquire)
 	strictLive := isStrictLiveService(v.service)
-	httpSchema := obj(map[string]any{
-		"session_key": map[string]any{"type": "string", "minLength": 1, "maxLength": 64},
-		"method":      map[string]any{"type": "string", "enum": []string{"GET", "HEAD"}},
-		"url":         map[string]any{"type": "string", "minLength": 1, "maxLength": 2048},
-		"headers":     map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string", "maxLength": 4096}},
-	}, "session_key", "method", "url")
-	httpDesc := "Send one controlled read-only HTTP request with a bound task session_key. The server injects the real credential only for the approved origin and task scope; authentication headers cannot be overridden. Only GET and HEAD are permitted. Request bodies, response bodies and response headers are withheld."
+	var httpSchema map[string]any
+	var httpDesc string
+	if strictLive {
+		httpSchema = obj(map[string]any{
+			"session_key": map[string]any{"type": "string", "minLength": 1, "maxLength": 64},
+			"method":      map[string]any{"type": "string", "enum": []string{"GET", "HEAD"}},
+			"url":         map[string]any{"type": "string", "minLength": 1, "maxLength": 2048},
+			"headers":     map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string", "maxLength": 4096}},
+		}, "session_key", "method", "url")
+		httpDesc = "Send one controlled read-only HTTP request with a bound task session_key. The server injects the real credential only for the approved origin and task scope; authentication headers cannot be overridden. Only GET and HEAD are permitted. Request bodies, response bodies and response headers are withheld."
+	} else {
+		httpSchema = obj(map[string]any{
+			"session_key": map[string]any{"type": "string", "minLength": 1, "maxLength": 64},
+			"method":      map[string]any{"type": "string", "enum": []string{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}},
+			"url":         map[string]any{"type": "string", "minLength": 1, "maxLength": 2048},
+			"headers":     map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string", "maxLength": 4096}},
+			"body":        map[string]any{"type": "string", "maxLength": authvault.MaxManagedRequestBody},
+		}, "session_key", "method", "url")
+		httpDesc = "Send one controlled authenticated HTTP request with a bound task session_key. The server injects the real credential only for the approved origin and task scope; authentication headers cannot be overridden. Response bodies and safe headers are returned with credential values redacted."
+	}
 	httpSchema["additionalProperties"] = false
 	managedHTTP := writeTool(authvault.LiveTool, httpDesc, httpSchema,
 		func(call context.Context, input json.RawMessage) (actool.Result, error) {
@@ -707,8 +720,10 @@ func parseStrictHeaderMap(raw json.RawMessage, maxKeys, maxBytes int) (map[strin
 }
 
 func parseManagedInput(raw []byte, strict bool) (req ManagedHTTPRequest, ok bool) {
-	_ = strict
 	allowed := map[string]bool{"session_key": true, "method": true, "url": true, "headers": true}
+	if !strict {
+		allowed["body"] = true
+	}
 	fields, ok := strictJSONObject(raw, 200<<10, allowed)
 	if !ok {
 		return req, false
@@ -730,6 +745,10 @@ func parseManagedInput(raw []byte, strict bool) (req ManagedHTTPRequest, ok bool
 	req.Method = strings.ToUpper(strings.TrimSpace(req.Method))
 	switch req.Method {
 	case "GET", "HEAD":
+	case "POST", "PUT", "PATCH", "DELETE", "OPTIONS":
+		if strict {
+			return req, false
+		}
 	default:
 		return req, false
 	}
@@ -739,6 +758,15 @@ func parseManagedInput(raw []byte, strict bool) (req ManagedHTTPRequest, ok bool
 	}
 	if v, exists := fields["headers"]; exists {
 		req.Headers, ok = parseStrictHeaderMap(v, 32, 16<<10)
+		if !ok {
+			return req, false
+		}
+	}
+	if v, exists := fields["body"]; exists {
+		if strict || req.Method == "GET" || req.Method == "HEAD" {
+			return req, false
+		}
+		req.Body, ok = strictJSONString(v, authvault.MaxManagedRequestBody)
 		if !ok {
 			return req, false
 		}
@@ -846,9 +874,30 @@ func managedHTTPReceipt(req ManagedHTTPRequest, res ManagedHTTPResult, strict bo
 	if res.TargetStatus > 0 {
 		receipt["target_status"] = res.TargetStatus
 	}
-	// Only structured status metadata may reach a model or transcript in either
-	// live or live_strict mode: never export upstream bodies, headers or cross-store refs.
-	_ = strict
+	// In live_strict mode, only structured status metadata reaches the model.
+	// In ordinary live mode, return the server-redacted response body and safe
+	// non-auth response headers on verified OK receipts.
+	if !strict && reason == "OK" && res.Usable && res.Verified {
+		receipt["body"] = res.Body
+		receipt["truncated"] = res.Truncated
+		if ct := safeVaultText(res.ContentType, 128); ct != "" {
+			receipt["content_type"] = ct
+		}
+		if len(res.Headers) > 0 {
+			safeHdrs := make(map[string]string, len(res.Headers))
+			for k, v := range res.Headers {
+				lower := strings.ToLower(strings.TrimSpace(k))
+				switch lower {
+				case "", "set-cookie", "cookie", "authorization", "proxy-authorization", "proxy-authenticate", "www-authenticate":
+					continue
+				}
+				safeHdrs[safeVaultText(k, 128)] = safeVaultText(v, 2048)
+			}
+			if len(safeHdrs) > 0 {
+				receipt["headers"] = safeHdrs
+			}
+		}
+	}
 	if v := safeVerification(res.Verification); v != "" {
 		receipt["verification"] = v
 	}

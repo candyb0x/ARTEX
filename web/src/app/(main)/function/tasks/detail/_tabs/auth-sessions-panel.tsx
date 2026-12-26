@@ -232,6 +232,13 @@ function SessionSummary({ entry }: { entry: VaultEntry }) {
         {entry.reuse_review_required && <Badge variant="secondary">{t("Reuse approval required")}</Badge>}
         {entry.auth_kind && <Badge variant="outline">{entry.auth_kind}</Badge>}
         {entry.label && <Badge variant="outline">{entry.label}</Badge>}
+        {(Boolean(entry.ended_at) || isLiveEntry(entry)) &&
+          Number.isSafeInteger(entry.material_version) &&
+          entry.material_version > 0 && (
+            <Badge variant="outline">
+              {t("Version")} · v{entry.material_version}
+            </Badge>
+          )}
         <span className="break-all">
           {entry.origin} · {entry.id.slice(0, 8)}
           {entry.host ? ` · ${entry.host}` : ""}
@@ -245,6 +252,11 @@ function SessionSummary({ entry }: { entry: VaultEntry }) {
           </span>
         )}
         {entry.extracted_at && <span>{t("Extracted at {time}", { time: date(entry.extracted_at) })}</span>}
+        {(Boolean(entry.ended_at) || isLiveEntry(entry)) &&
+          entry.last_seen_at &&
+          Number.isFinite(Date.parse(entry.last_seen_at)) && (
+            <time dateTime={entry.last_seen_at}>{t("Last seen at {time}", { time: date(entry.last_seen_at) })}</time>
+          )}
         {entry.created_at && (
           <span>
             {t("Created at")} · {date(entry.created_at)}
@@ -719,7 +731,7 @@ export function OwnerVaultPanel({
         )}
       </Card>
       {live && !ended && canManageDenylist && <VaultDenylistCard policy={effectivePolicy} />}
-      {live && !ended && allowlistMode && canManageOrigins && <VaultOriginsCard />}
+      {live && !ended && canManageOrigins && <VaultOriginsCard policy={effectivePolicy} />}
     </div>
   );
 }
@@ -741,6 +753,7 @@ function VaultInventory({
 }) {
   const [mode, setMode] = useState<Custody>("task_only");
   const [history, setHistory] = useState("");
+  const [historyFilter, setHistoryFilter] = useState("");
   const scope = taskId ?? "owner";
   const entries = useInfiniteQuery({
     queryKey: [...queryKeys.authVault(scope), ended ? "ended" : "entries"],
@@ -749,8 +762,25 @@ function VaultInventory({
     getNextPageParam: (last) => last.next || undefined,
     ...poll,
   });
+  const records = entries.isSuccess ? entries.data.pages.flatMap((page) => page.entries) : [];
+  const search = historyFilter.trim().toLowerCase();
+  const visibleRecords = search
+    ? records.filter((row) => row.origin.toLowerCase().includes(search) || row.host?.toLowerCase().includes(search))
+    : records;
+  const filterLabel = ended
+    ? t("Filter loaded history by origin or host")
+    : t("Filter loaded sessions by origin or host");
   return (
     <CardContent className="grid gap-3">
+      {entries.isSuccess && (records.length > 0 || historyFilter) && (
+        <Input
+          type="search"
+          aria-label={filterLabel}
+          placeholder={filterLabel}
+          value={historyFilter}
+          onChange={(event) => setHistoryFilter(event.target.value)}
+        />
+      )}
       {enroll && (
         <div className="flex flex-wrap items-center gap-2">
           <NativeSelect
@@ -770,107 +800,112 @@ function VaultInventory({
       )}
       {entries.isError && <VaultError retry={() => void entries.refetch()} />}
       {entries.isPending && <Skeleton className="h-16 w-full" />}
-      {entries.isSuccess && entries.data.pages.every((page) => page.entries.length === 0) && (
-        <span className="text-muted-foreground">{t("No data")}</span>
+      {entries.isSuccess && visibleRecords.length === 0 && (
+        <span className="text-muted-foreground">{search ? t("No results found.") : t("No data")}</span>
       )}
-      {entries.isSuccess &&
-        entries.data.pages
-          .flatMap((page) => page.entries)
-          .map((entry) => (
-            <div className="grid gap-2 border-t pt-3" key={entry.id}>
-              <SessionSummary entry={entry} />
-              <div className="flex flex-wrap items-center gap-1">
-                {taskId !== null &&
-                  (entry.can_bind ? (
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      disabled={busy}
-                      onClick={() => setDecision({ kind: "bind", entry, alias: "" })}
-                    >
-                      <LinkIcon />
-                      {t("Link to this task")}
-                    </Button>
-                  ) : (
-                    entry.reason !== "REVOKED" && <Badge variant="outline">{reasonLabel(entry.reason)}</Badge>
-                  ))}
-                {isLiveEntry(entry) &&
-                  !ended &&
-                  !entry.ended_at &&
-                  ["pending", "stale", "verified"].includes(entry.state) && (
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      disabled={busy}
-                      onClick={() => setDecision({ kind: "verify_entry", entry })}
-                    >
-                      {t("Verify")}
-                    </Button>
-                  )}
-                {isLiveEntry(entry) &&
-                  onEdit &&
-                  entry.reuse_review_required &&
-                  entry.custody_mode === "reusable" &&
-                  !ended &&
-                  !entry.ended_at &&
-                  entry.state === "verified" && (
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      disabled={busy}
-                      onClick={() =>
-                        setDecision({
-                          kind: "edit_entry",
-                          entry,
-                          custody_mode: "reusable",
-                          confirm_reuse: true,
-                        })
-                      }
-                    >
-                      {t("Approve reuse")}
-                    </Button>
-                  )}
+      {visibleRecords.map((entry) => (
+        <div className="grid gap-2 border-t pt-3" key={entry.id}>
+          <SessionSummary entry={entry} />
+          <div className="flex flex-wrap items-center gap-1">
+            {taskId !== null &&
+              (entry.can_bind ? (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => setDecision({ kind: "bind", entry, alias: "" })}
+                >
+                  <LinkIcon />
+                  {t("Link to this task")}
+                </Button>
+              ) : (
+                entry.reason !== "REVOKED" && <Badge variant="outline">{reasonLabel(entry.reason)}</Badge>
+              ))}
+            {isLiveEntry(entry) &&
+              !ended &&
+              !entry.ended_at &&
+              ["pending", "stale", "verified"].includes(entry.state) && (
+                <>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={busy || entry.has_verify_contract === false}
+                    title={
+                      entry.has_verify_contract === false
+                        ? t("Configure a verification URL for this origin first")
+                        : undefined
+                    }
+                    onClick={() => setDecision({ kind: "verify_entry", entry })}
+                  >
+                    {t("Verify")}
+                  </Button>
+                  {entry.has_verify_contract === false && <Badge variant="outline">{t("No verification URL")}</Badge>}
+                </>
+              )}
+            {isLiveEntry(entry) &&
+              onEdit &&
+              entry.reuse_review_required &&
+              entry.custody_mode === "reusable" &&
+              !ended &&
+              !entry.ended_at &&
+              entry.state === "verified" && (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={busy}
+                  onClick={() =>
+                    setDecision({
+                      kind: "edit_entry",
+                      entry,
+                      custody_mode: "reusable",
+                      confirm_reuse: true,
+                    })
+                  }
+                >
+                  {t("Approve reuse")}
+                </Button>
+              )}
+            <Button
+              variant="ghost"
+              size="sm"
+              aria-expanded={history === entry.id}
+              onClick={() => setHistory(history === entry.id ? "" : entry.id)}
+            >
+              <HistoryIcon />
+              {t("Audit events")}
+            </Button>
+            {!ended && !entry.ended_at && ["pending", "verified", "stale", "suspended"].includes(entry.state) && (
+              <div className="ml-auto flex flex-wrap gap-1">
                 <Button
                   variant="ghost"
                   size="sm"
-                  aria-expanded={history === entry.id}
-                  onClick={() => setHistory(history === entry.id ? "" : entry.id)}
+                  disabled={busy}
+                  onClick={() => setDecision({ kind: entry.state === "suspended" ? "resume" : "suspend", entry })}
                 >
-                  <HistoryIcon />
-                  {t("Audit events")}
+                  {entry.state === "suspended" ? t("Resume") : t("Pause")}
                 </Button>
-                {!ended && !entry.ended_at && ["pending", "verified", "stale", "suspended"].includes(entry.state) && (
-                  <div className="ml-auto flex flex-wrap gap-1">
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      disabled={busy}
-                      onClick={() => setDecision({ kind: entry.state === "suspended" ? "resume" : "suspend", entry })}
-                    >
-                      {entry.state === "suspended" ? t("Resume") : t("Pause")}
-                    </Button>
-                    <Button
-                      variant="destructive"
-                      size="sm"
-                      disabled={busy}
-                      onClick={() => setDecision({ kind: "revoke", entry })}
-                    >
-                      {t("Revoke for all tasks")}
-                    </Button>
-                  </div>
-                )}
+                <Button
+                  variant="destructive"
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => setDecision({ kind: "revoke", entry })}
+                >
+                  {t("Revoke for all tasks")}
+                </Button>
               </div>
-              {taskId === null &&
-                onEdit &&
-                isLiveEntry(entry) &&
-                !ended &&
-                !entry.ended_at &&
-                ["pending", "verified", "stale", "suspended"].includes(entry.state) && (
-                  <LiveCustody entry={entry} busy={busy} onEdit={onEdit} />
-                )}
-              {history === entry.id && <EntryHistory taskId={scope} entryId={entry.id} />}
-            </div>
-          ))}
+            )}
+          </div>
+          {taskId === null &&
+            onEdit &&
+            isLiveEntry(entry) &&
+            !ended &&
+            !entry.ended_at &&
+            ["pending", "verified", "stale", "suspended"].includes(entry.state) && (
+              <LiveCustody entry={entry} busy={busy} onEdit={onEdit} />
+            )}
+          {history === entry.id && <EntryHistory taskId={scope} entryId={entry.id} />}
+        </div>
+      ))}
       {entries.hasNextPage && (
         <Button
           size="sm"
@@ -1570,15 +1605,26 @@ function originToInput(o: VaultOrigin): OriginDraft {
   };
 }
 
-export function VaultOriginsCard({ initialEditing = null }: { initialEditing?: VaultOrigin | null } = {}) {
+export function VaultOriginsCard({
+  initialEditing = null,
+  policy,
+}: {
+  initialEditing?: VaultOrigin | null;
+  policy?: string;
+} = {}) {
+  const denylistMode = policy === "denylist";
   return (
     <Card>
       <CardHeader>
-        <CardTitle>{t("Allowed origins")}</CardTitle>
+        <CardTitle>{denylistMode ? t("Verification & extraction rules") : t("Allowed origins")}</CardTitle>
         <CardDescription>
-          {t(
-            "Origin allowlist controls which proxy traffic may be extracted into the vault. Verification contracts confirm a stored credential against a read-only same-origin endpoint.",
-          )}
+          {denylistMode
+            ? t(
+                "Optional per-origin rules for verification URLs, custom auth headers, and ignored cookies. Default capture-all still applies.",
+              )
+            : t(
+                "Origin allowlist controls which proxy traffic may be extracted into the vault. Verification contracts confirm a stored credential against a read-only same-origin endpoint.",
+              )}
         </CardDescription>
       </CardHeader>
       <CardContent className="grid gap-3">
@@ -1616,6 +1662,7 @@ function VaultOriginsEditor({
     toForm: originToInput,
     saveRule: saveVaultOrigin,
     deleteRule: deleteVaultOrigin,
+    requireAck: true,
   });
   const { statusText, ttlText } = form;
   return (

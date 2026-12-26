@@ -207,6 +207,89 @@ func TestProtectedLegacyCaptureRemainsQuarantined(t *testing.T) {
 	}
 }
 
+// Exercise the process logger in a fresh process, before any private listener
+// can have installed its own guard. No listener or external request is needed.
+func TestProxyLogPrivacy(t *testing.T) {
+	const flag = "ARTEX_TEST_PROXY_LOG_PRIVACY"
+	if os.Getenv(flag) == "1" {
+		tr, err := Open(t.TempDir(), "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tr.Close()
+		const raw = "https://example.invalid/private-marker?token=query-marker&key=key-marker&sugkey=extra-marker&other=unknown-marker"
+		logger := mproxy.NewInstanceLogger(":0", "instance-marker")
+		logger.Error(&url.Error{Op: "Get", URL: raw, Err: context.Canceled})
+		logger.Warn(&url.Error{Op: "Get", URL: raw, Err: context.DeadlineExceeded})
+		logrus.WithField("component", "unrelated-component").Info("unrelated-event")
+
+		// Force failures at the three application logging sites without
+		// storing the test URL or contacting its host.
+		if err := tr.db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr.recordViews(requestView{url: u, method: "GET"}, responseView{status: 200}, nil, "")
+		if err := tr.RecordExternal(ExternalExchange{Method: "GET", URL: raw}); err == nil {
+			t.Fatal("expected the closed store to reject the record")
+		}
+		f := newFlow("example.invalid", "GET", "/", nil, nil)
+		f.Request.URL = u
+		(&sink{t: tr}).startStream(f, "sse")
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestProxyLogPrivacy$")
+	cmd.Env = append(os.Environ(), flag+"=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("logging fixture failed: %v", err)
+	}
+	output := string(out)
+	for _, marker := range []string{"private-marker", "query-marker", "key-marker", "extra-marker", "unknown-marker", "instance-marker"} {
+		if strings.Contains(output, marker) {
+			t.Errorf("proxy log exposed %q", marker)
+		}
+	}
+	for _, diagnostic := range []string{"level=error", "level=warning", "context_canceled", "deadline_exceeded",
+		"failed to record exchange", "failed to ingest external exchange", "failed to record stream",
+		"unrelated-event", "unrelated-component"} {
+		if !strings.Contains(output, diagnostic) {
+			t.Errorf("expected diagnostic %q is missing", diagnostic)
+		}
+	}
+}
+
+func TestProxyLogReasonNeverUsesErrorText(t *testing.T) {
+	for _, tc := range []struct {
+		cause error
+		want  string
+	}{
+		{context.Canceled, "context_canceled"},
+		{context.DeadlineExceeded, "deadline_exceeded"},
+		{errors.New("nested-marker"), "*url.Error"},
+	} {
+		err := &url.Error{Op: "Get", URL: "https://example.invalid/?q=query-marker", Err: tc.cause}
+		if reason := trafficLogReason(err); reason != tc.want {
+			t.Error("unexpected error category")
+		}
+	}
+}
+
+func TestExternalValidationErrorsOmitRequestValues(t *testing.T) {
+	for _, exchange := range []ExternalExchange{
+		{URL: "https://invalid%zz/?key=query-marker", Method: "GET"},
+		{URL: "https://example.invalid/?key=query-marker"},
+		{URL: "https://example.invalid/", Method: "invalid method-marker"},
+	} {
+		if err := (&Traffic{}).RecordExternal(exchange); err == nil || strings.Contains(err.Error(), "-marker") {
+			t.Error("expected a validation error without request values")
+		}
+	}
+}
+
 func TestProtectedControlHeadersBlocked(t *testing.T) {
 	tr := protectedTraffic(t, t.TempDir())
 	s := tr.proxy.Addons[0].(*sink)

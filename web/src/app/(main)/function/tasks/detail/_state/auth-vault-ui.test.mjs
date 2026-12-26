@@ -362,6 +362,35 @@ for (const { key, Card: RuleCard, first, other, add, field } of ruleCards) {
     assert.equal(draft(m).value, "draft");
   }
 
+  test(`${key} only clears a draft after an explicit success acknowledgment`, async () => {
+    const responses = [
+      json({ ok: false }),
+      json({}),
+      json({ ok: "true" }),
+      json(null),
+      new Response(null, { status: 204 }),
+      json({ ok: true }),
+    ];
+    const calls = setupFetch(({ method }) => (method === "GET" ? list() : responses.shift()));
+    const m = await mount(React.createElement(RuleCard));
+    try {
+      await edit(m);
+      for (const label of ["Save", "Delete", "Save", "Delete", "Save"]) {
+        await press(m, label);
+        await waitFor(() => !draft(m).disabled);
+        assert.equal(draft(m).value, "draft");
+        assert.ok(findButton(m, "Save") && !findButton(m, add));
+        assert.equal(calls.filter((call) => call.method === "GET").length, 1);
+      }
+      await press(m, "Save");
+      await waitFor(() => findButton(m, add));
+      assert.equal(draft(m).value, "");
+      assert.equal(responses.length, 0);
+    } finally {
+      await m.unmount();
+    }
+  });
+
   for (const status of [403, 503]) {
     test(`${key} initial ${status} keeps the editor hidden until a valid response`, async () => {
       let failed = true;
@@ -701,7 +730,7 @@ test("only a valid origins array displays a list or empty state", async () => {
   }
 });
 
-test("live denylist mode shows capture denylist without requiring an allowlist", async () => {
+test("live denylist mode shows capture denylist and optional verification rules without requiring an allowlist", async () => {
   setupFetch(({ url }) => {
     if (url === "/api/auth-vault/status") {
       return json({
@@ -717,6 +746,7 @@ test("live denylist mode shows capture denylist without requiring an allowlist",
       });
     }
     if (url.endsWith("/denylist")) return json({ live: true, denylist: [] });
+    if (url.endsWith("/origins")) return json({ live: true, origins: [] });
     if (url.endsWith("/pending")) return json({ pending: [], total: 0 });
     if (url.endsWith("/entries")) return json({ live: true, synthetic: false, entries: [] });
     throw new Error(`unexpected request: ${url}`);
@@ -727,6 +757,8 @@ test("live denylist mode shows capture denylist without requiring an allowlist",
       () => text(m).includes("All proxied traffic credentials are captured by default."),
       "denylist policy",
     );
+    await waitFor(() => text(m).includes("Verification & extraction rules"), "optional origin rules");
+    assert.ok(text(m).includes("Default capture-all still applies."));
     assert.ok(!text(m).includes("Allowed origins"));
   } finally {
     await m.unmount();
@@ -1233,5 +1265,122 @@ test("the owner can review an ended identity without controls for changing it", 
     assert.ok(calls.every((c) => c.method === "GET"));
   } finally {
     await mounted.unmount();
+  }
+});
+
+test("ended history shows version and last seen and filters only the loaded pages", async () => {
+  const ended = {
+    ...syntheticBinding,
+    material_version: 12,
+    last_seen_at: "2025-12-31T22:00:00Z",
+    ended_at: "2026-01-01T00:00:00Z",
+    state: "revoked",
+    can_bind: null,
+  };
+  const second = {
+    ...ended,
+    id: secondID,
+    origin: "https://second.example.test",
+    host: "archive.invalid",
+    material_version: 7,
+    last_seen_at: null,
+  };
+  const calls = setupFetch(({ url }) => {
+    if (url === "/api/auth-vault/status") return json(makeVaultStatus());
+    if (url === "/api/auth-vault/entries?view=ended") return json({ synthetic: true, entries: [ended], next: "more" });
+    if (url === "/api/auth-vault/entries?view=ended&after=more") return json({ synthetic: true, entries: [second] });
+    return json({ synthetic: true, entries: [] });
+  });
+  const m = await mount(React.createElement(SessionVaultPage));
+  try {
+    await waitFor(() => findButton(m, "Ended"));
+    const tab = findButton(m, "Ended");
+    await act(async () => {
+      tab.dispatchEvent(new dom.window.MouseEvent("mousedown", { button: 0, bubbles: true }));
+      click(tab);
+    });
+    await waitFor(() => findButton(m, "Load more"));
+    assert.match(text(m), /v12/);
+    assert.match(text(m), /Last seen at/);
+    assert.equal(m.container.querySelector("time")?.dateTime, ended.last_seen_at);
+    const filter = m.container.querySelector('input[type="search"]');
+    assert.ok(filter);
+    const count = calls.length;
+    await enterText(filter, " ARCHIVE.INVALID ");
+    assert.match(text(m), /No results found/);
+    assert.equal(calls.length, count);
+    await press(m, "Load more");
+    await waitFor(() => text(m).includes("v7"));
+    assert.doesNotMatch(text(m), /v12|Last seen at|Invalid Date/);
+    await enterText(filter, "HTTPS://APP.EXAMPLE");
+    assert.match(text(m), /v12/);
+    assert.doesNotMatch(text(m), /v7/);
+    await enterText(filter, "");
+    assert.match(text(m), /v7/);
+    assert.equal(calls.length, count + 1);
+    assert.ok(calls.every((call) => call.method === "GET"));
+  } finally {
+    await m.unmount();
+  }
+});
+
+test("live active entries show version, last seen, filter by origin, and disable Verify without a verification URL", async () => {
+  const withoutContract = {
+    ...syntheticBinding,
+    id: exclusion.id,
+    source_kind: "proxy",
+    auth_kind: "cookie",
+    origin: "https://github.com",
+    host: "github.com",
+    actor_ref: "proxy:cookie",
+    material_version: 3,
+    last_seen_at: "2026-12-26T15:50:01Z",
+    has_verify_contract: false,
+    can_bind: null,
+  };
+  const withContract = {
+    ...withoutContract,
+    id: secondID,
+    origin: "https://api.example.test",
+    host: "api.example.test",
+    material_version: 5,
+    has_verify_contract: true,
+  };
+  setupFetch(({ url }) => {
+    if (url === "/api/auth-vault/status") {
+      return json({
+        ...makeVaultStatus(),
+        live: true,
+        strict: false,
+        can_manage_origins: true,
+        can_manage_denylist: true,
+        capture_policy: "denylist",
+      });
+    }
+    if (url.endsWith("/denylist")) return json({ live: true, denylist: [] });
+    if (url.endsWith("/origins")) return json({ live: true, origins: [] });
+    if (url.endsWith("/pending")) return json({ pending: [], total: 0 });
+    if (url.endsWith("/entries"))
+      return json({ live: true, synthetic: false, entries: [withoutContract, withContract] });
+    throw new Error(`unexpected request: ${url}`);
+  });
+  const m = await mount(React.createElement(SessionVaultPage));
+  try {
+    await waitFor(() => text(m).includes("https://github.com") && text(m).includes("https://api.example.test"));
+    assert.match(text(m), /v3/);
+    assert.match(text(m), /v5/);
+    assert.match(text(m), /Last seen at/);
+    assert.match(text(m), /No verification URL/);
+    const verifyButtons = [...m.container.querySelectorAll("button")].filter((b) => b.textContent?.trim() === "Verify");
+    assert.equal(verifyButtons.length, 2);
+    assert.equal(verifyButtons[0].disabled, true);
+    assert.equal(verifyButtons[1].disabled, false);
+    const filter = m.container.querySelector('input[type="search"]');
+    assert.ok(filter);
+    await enterText(filter, "github.com");
+    assert.ok(text(m).includes("https://github.com"));
+    assert.ok(!text(m).includes("https://api.example.test"));
+  } finally {
+    await m.unmount();
   }
 });

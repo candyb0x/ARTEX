@@ -162,8 +162,23 @@ func rewrapVaultMarkers(ctx context.Context, tx *sql.Tx, oldBox, newBox *secretB
 			if ferr != nil {
 				return 0, errVaultMarker
 			}
-			if _, err := tx.ExecContext(ctx, `UPDATE auth_vault_entries SET fingerprint=$2
- WHERE id=$1 AND source_kind IN ('proxy','manual')`, u.row.entry, fp); err != nil {
+			var owner int64
+			var origin string
+			if err := tx.QueryRowContext(ctx, `UPDATE auth_vault_entries SET fingerprint=$2
+ WHERE id=$1 AND source_kind IN ('proxy','manual')
+ RETURNING owner_user_id,origin`, u.row.entry, fp).Scan(&owner, &origin); err != nil {
+				if err != sql.ErrNoRows {
+					return 0, err
+				}
+				continue
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM auth_vault_entry_fingerprints WHERE entry_id=$1`, u.row.entry); err != nil {
+				return 0, err
+			}
+			if err := recordEntryFingerprint(ctx, tx, owner, origin, fp, u.row.entry, u.row.version); err != nil {
+				return 0, err
+			}
+			if err := replaceCookieAnchors(ctx, tx, newBox, u.row.entry, owner, origin, u.payload.Cookies); err != nil {
 				return 0, err
 			}
 		}

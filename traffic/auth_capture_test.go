@@ -142,6 +142,12 @@ func TestAuthTapRunsInParallelWithoutBlockingTrafficMonitor(t *testing.T) {
 
 	select {
 	case ev := <-captured:
+		if ev.FlowID != recs[0].ID {
+			t.Fatalf("parallel tap FlowID=%q does not match recorded exchange ID=%q", ev.FlowID, recs[0].ID)
+		}
+		if _, _, err := tr.Get(ev.FlowID); err != nil {
+			t.Fatalf("tapped FlowID %q not found in traffic store: %v", ev.FlowID, err)
+		}
 		if ev.RequestHeader.Get("Cookie") != "sid=req-cookie-val" {
 			t.Fatalf("missing request Cookie in tapped exchange: %+v", ev.RequestHeader)
 		}

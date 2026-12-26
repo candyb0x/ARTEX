@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"errors"
+	"io"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -445,10 +446,71 @@ func (r *vaultRun) AcquireAuthSession(ctx context.Context, ri agent.RunInfo, req
 	}, nil
 }
 
-// Existing scope and reuse approvals never authorize write operations in
-// either protected mode (live or live_strict): only GET and HEAD are allowed.
-func validManagedMethod(method string) bool {
-	return method == http.MethodGet || method == http.MethodHead
+// live_strict allows only read-only GET/HEAD; ordinary live mode allows
+// standard HTTP methods with server-injected credentials and scrubbed bodies.
+func validManagedMethod(method string, strict bool) bool {
+	switch method {
+	case http.MethodGet, http.MethodHead:
+		return true
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions:
+		return !strict
+	default:
+		return false
+	}
+}
+
+func redactSecrets(text string, secrets []string) string {
+	if text == "" || len(secrets) == 0 {
+		return text
+	}
+	for _, s := range secrets {
+		if len(s) >= 3 && strings.Contains(text, s) {
+			text = strings.ReplaceAll(text, s, "[REDACTED]")
+		}
+	}
+	return text
+}
+
+func safeManagedResponseHeaders(respHeader http.Header, payload av.CredentialPayload, secrets []string) map[string]string {
+	if len(respHeader) == 0 {
+		return nil
+	}
+	payloadHdrs := make(map[string]bool, len(payload.Headers))
+	for k := range payload.Headers {
+		payloadHdrs[strings.ToLower(strings.TrimSpace(k))] = true
+	}
+	names := make([]string, 0, len(respHeader))
+	for k := range respHeader {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	out := map[string]string{}
+	for _, name := range names {
+		lower := strings.ToLower(strings.TrimSpace(name))
+		switch lower {
+		case "", "set-cookie", "cookie", "authorization", "proxy-authorization", "proxy-authenticate", "www-authenticate":
+			continue
+		}
+		if payloadHdrs[lower] {
+			continue
+		}
+		vals := respHeader.Values(name)
+		if len(vals) == 0 {
+			continue
+		}
+		joined := redactSecrets(strings.Join(vals, ", "), secrets)
+		if len(joined) > 2048 {
+			joined = joined[:2048]
+		}
+		out[http.CanonicalHeaderKey(name)] = joined
+		if len(out) >= 32 {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func secretValuesForRedaction(p av.CredentialPayload, respHeader http.Header) []string {
@@ -526,6 +588,7 @@ type managedPlan struct {
 	runID         string
 	intentID      int64
 	method        string
+	body          string
 	sessionKey    string
 }
 
@@ -537,12 +600,22 @@ func (r *vaultRun) prepareManagedHTTP(ctx context.Context, ri agent.RunInfo, req
 	out.SessionKey = req.SessionKey
 	method := strings.ToUpper(strings.TrimSpace(req.Method))
 	out.Method = method
-	if !validManagedMethod(method) {
+	if !validManagedMethod(method, r.v.strict) {
 		out.Reason = "OPERATION_DENIED"
 		out.Sent = boolPtr(false)
 		return nil, out, nil
 	}
-	if !av.ValidKey(req.SessionKey) || len(req.URL) == 0 || len(req.URL) > 2048 || req.Body != "" {
+	if !av.ValidKey(req.SessionKey) || len(req.URL) == 0 || len(req.URL) > 2048 {
+		out.Reason = "OPERATION_DENIED"
+		out.Sent = boolPtr(false)
+		return nil, out, nil
+	}
+	if r.v.strict && req.Body != "" {
+		out.Reason = "OPERATION_DENIED"
+		out.Sent = boolPtr(false)
+		return nil, out, nil
+	}
+	if len(req.Body) > av.MaxManagedRequestBody || ((method == http.MethodGet || method == http.MethodHead) && req.Body != "") {
 		out.Reason = "OPERATION_DENIED"
 		out.Sent = boolPtr(false)
 		return nil, out, nil
@@ -731,7 +804,7 @@ func (r *vaultRun) prepareManagedHTTP(ctx context.Context, ri agent.RunInfo, req
 		opID: uuid.NewString(),
 		task: t, leaseID: leaseID, taskID: t.ID, taskEpoch: t.Epoch, entry: b.Entry, binding: b, payload: payload,
 		target: target, headers: mergedHeaders, until: until, runID: ri.RunID,
-		intentID: ri.IntentID, method: method, sessionKey: req.SessionKey,
+		intentID: ri.IntentID, method: method, body: req.Body, sessionKey: req.SessionKey,
 	}, out, nil
 }
 
@@ -856,9 +929,13 @@ func (r *vaultRun) finishManagedHTTP(plan *managedPlan, result agent.ManagedHTTP
 		}
 		return sanitizeManagedFailure(result, reason), nil
 	}
-	// Project an allowlisted receipt only. Neither live nor live_strict exports
-	// upstream bodies, content types, headers or cross-store traffic references.
-	result.Body, result.ContentType, result.Headers, result.Truncated, result.TrafficID = "", "", nil, false, ""
+	// In live_strict mode, withhold upstream bodies, content types, and
+	// headers completely. Ordinary live mode returns already-scrubbed content
+	// while still withholding cross-store traffic references.
+	result.TrafficID = ""
+	if r.v.strict {
+		result.Body, result.ContentType, result.Headers, result.Truncated = "", "", nil, false
+	}
 	result.Reason = reason
 	return result, nil
 }
@@ -900,7 +977,11 @@ func (r *vaultRun) ManagedHTTP(ctx context.Context, ri agent.RunInfo, req agent.
 	}
 	plan.addrs = addrs
 	now := time.Now().UTC()
-	httpReq, err := http.NewRequestWithContext(withVaultDial(ctx, plan.taskID, plan.addrs), plan.method, plan.target.String(), nil)
+	var reqBody io.Reader
+	if plan.body != "" {
+		reqBody = strings.NewReader(plan.body)
+	}
+	httpReq, err := http.NewRequestWithContext(withVaultDial(ctx, plan.taskID, plan.addrs), plan.method, plan.target.String(), reqBody)
 	if err != nil {
 		out.Reason = "OPERATION_DENIED"
 		out.Sent = boolPtr(false)
@@ -938,7 +1019,19 @@ func (r *vaultRun) ManagedHTTP(ctx context.Context, ri agent.RunInfo, req agent.
 	out.Verified = true
 	out.Usable = true
 	out.Reason = "OK"
-	// Discard untrusted response text in both live and live_strict modes.
+	if !r.v.strict {
+		// Read a bounded response body and scrub any echoed or newly-issued
+		// credential values before returning business content to the agent.
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, av.MaxManagedBody+1))
+		if len(raw) > av.MaxManagedBody {
+			out.Truncated = true
+			raw = raw[:av.MaxManagedBody]
+		}
+		secrets := secretValuesForRedaction(plan.payload, resp.Header)
+		out.Body = redactSecrets(string(raw), secrets)
+		out.ContentType = redactSecrets(strings.TrimSpace(resp.Header.Get("Content-Type")), secrets)
+		out.Headers = safeManagedResponseHeaders(resp.Header, plan.payload, secrets)
+	}
 	// Final release is gated by finishManagedHTTP's post-commit lease check.
 	now = time.Now().UTC()
 	outcome := av.Outcome{

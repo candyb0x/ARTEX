@@ -150,8 +150,8 @@ func (a *authTapAddon) Response(f *mproxy.Flow) {
 	if at.IsZero() {
 		at = time.Now()
 	}
-	flowID := ""
-	if f.Id != uuid.Nil {
+	flowID := a.t.takeFlowExchangeID(f)
+	if flowID == "" && f.Id != uuid.Nil {
 		flowID = f.Id.String()
 	}
 	u := *f.Request.URL
@@ -218,4 +218,15 @@ func (t *Traffic) peekFlowTaskID(f *mproxy.Flow) string {
 		}
 	}
 	return t.taskIDForConn(flowClientConn(f))
+}
+
+// takeFlowExchangeID returns and clears the exchange ID recorded for f when
+// the primary traffic monitor persisted it.
+func (t *Traffic) takeFlowExchangeID(f *mproxy.Flow) string {
+	if f != nil && f.Id != uuid.Nil {
+		if v, ok := t.flowExchangeIDs.LoadAndDelete(keyOf(f)); ok {
+			return v.(string)
+		}
+	}
+	return ""
 }

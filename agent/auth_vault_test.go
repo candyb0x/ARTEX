@@ -349,3 +349,106 @@ func TestAuthVaultProtectedChatIgnoresLegacyHistory(t *testing.T) {
 	}
 	assertTranscriptUntouched(t, store, id, previous, false)
 }
+
+type liveVaultProbe struct {
+	vaultProbe
+	strict    bool
+	lastReq   ManagedHTTPRequest
+	httpRes   ManagedHTTPResult
+	httpCalls int
+}
+
+func (l *liveVaultProbe) SupportsLive() bool       { return true }
+func (l *liveVaultProbe) SupportsStrictLive() bool { return l.strict }
+func (l *liveVaultProbe) ListAuthSessionsFor(context.Context, RunInfo, string, string) (LiveSessionList, error) {
+	return LiveSessionList{}, nil
+}
+func (l *liveVaultProbe) AcquireAuthSession(context.Context, RunInfo, AcquireAuthSessionRequest) (AcquireAuthSessionResult, error) {
+	return AcquireAuthSessionResult{Status: "bound", SessionKey: "live_key", Reason: "OK"}, nil
+}
+func (l *liveVaultProbe) ManagedHTTP(_ context.Context, _ RunInfo, req ManagedHTTPRequest) (ManagedHTTPResult, error) {
+	l.httpCalls++
+	l.lastReq = req
+	return l.httpRes, nil
+}
+
+func TestAuthVaultLiveVsStrictManagedHTTP(t *testing.T) {
+	sentTrue := true
+	sampleRes := ManagedHTTPResult{
+		SessionKey:   "live_key",
+		Method:       "POST",
+		Sent:         &sentTrue,
+		Verified:     true,
+		Usable:       true,
+		Reason:       "OK",
+		TargetStatus: 200,
+		Body:         `{"profile":"alice","token":"[REDACTED]"}`,
+		ContentType:  "application/json",
+		Headers: map[string]string{
+			"Content-Type":  "application/json",
+			"X-Trace-Id":    "trace-42",
+			"Set-Cookie":    "sid=SHOULD_BE_STRIPPED",
+			"Authorization": "Bearer SHOULD_BE_STRIPPED",
+		},
+		Verification: "verified",
+	}
+
+	// Ordinary live mode: POST + request body accepted; redacted body & safe headers returned.
+	live := &liveVaultProbe{strict: false, httpRes: sampleRes}
+	liveCtx, liveEnd := workerRunContext(WithLiveAuthVault(t.Context(), live), RunInfo{TaskID: 17, IntentID: 5})
+	defer liveEnd()
+	if strings.Contains(authVaultNoticeFor(liveCtx), "Response content is withheld") {
+		t.Fatalf("ordinary live notice unexpectedly says response content is withheld: %s", authVaultNoticeFor(liveCtx))
+	}
+	liveTools := map[string]actool.CoreTool{}
+	for _, tool := range authVaultTools(liveCtx, "worker", nil) {
+		liveTools[tool.Name()] = tool
+	}
+	postInput := `{"session_key":"live_key","method":"POST","url":"https://app.example.test/api/update","headers":{"Content-Type":"application/json"},"body":"{\"k\":\"v\"}"}`
+	res, err := liveTools["managed_http_request"].Call(liveCtx, json.RawMessage(postInput), nil)
+	if err != nil || res.IsError {
+		t.Fatalf("live POST failed: res=%v err=%v", res, err)
+	}
+	flat := res.Flatten()
+	if live.httpCalls != 1 || live.lastReq.Method != "POST" || live.lastReq.Body != `{"k":"v"}` {
+		t.Fatalf("live provider received unexpected request: %+v", live.lastReq)
+	}
+	var gotReceipt struct {
+		Body        string            `json:"body"`
+		ContentType string            `json:"content_type"`
+		Headers     map[string]string `json:"headers"`
+	}
+	if err := json.Unmarshal([]byte(flat), &gotReceipt); err != nil {
+		t.Fatalf("unmarshal live receipt: %v (%s)", err, flat)
+	}
+	if !strings.Contains(gotReceipt.Body, `"profile":"alice"`) || gotReceipt.ContentType != "application/json" || gotReceipt.Headers["X-Trace-Id"] != "trace-42" {
+		t.Fatalf("live receipt missing response body or safe headers: %+v", gotReceipt)
+	}
+	if strings.Contains(flat, "SHOULD_BE_STRIPPED") || strings.Contains(flat, "Set-Cookie") {
+		t.Fatalf("live receipt leaked sensitive response headers: %s", flat)
+	}
+	// GET with body must still be rejected.
+	if bad, err := liveTools["managed_http_request"].Call(liveCtx, json.RawMessage(`{"session_key":"live_key","method":"GET","url":"https://app.example.test/me","body":"nope"}`), nil); err != nil || !bad.IsError {
+		t.Fatalf("GET with body should be rejected: %v %v", bad, err)
+	}
+
+	// Strict live mode: POST & body rejected, and GET withholds body & headers.
+	strict := &liveVaultProbe{strict: true, httpRes: sampleRes}
+	strictCtx, strictEnd := workerRunContext(WithLiveAuthVault(t.Context(), strict), RunInfo{TaskID: 17, IntentID: 6})
+	defer strictEnd()
+	strictTools := map[string]actool.CoreTool{}
+	for _, tool := range authVaultTools(strictCtx, "worker", nil) {
+		strictTools[tool.Name()] = tool
+	}
+	if bad, err := strictTools["managed_http_request"].Call(strictCtx, json.RawMessage(postInput), nil); err != nil || !bad.IsError || strict.httpCalls != 0 {
+		t.Fatalf("strict mode must reject POST and body before calling provider: res=%v err=%v calls=%d", bad, err, strict.httpCalls)
+	}
+	getRes, err := strictTools["managed_http_request"].Call(strictCtx, json.RawMessage(`{"session_key":"live_key","method":"GET","url":"https://app.example.test/me"}`), nil)
+	if err != nil || getRes.IsError {
+		t.Fatalf("strict GET failed: res=%v err=%v", getRes, err)
+	}
+	sflat := getRes.Flatten()
+	if strings.Contains(sflat, "alice") || strings.Contains(sflat, "trace-42") || strings.Contains(sflat, `"body"`) || strings.Contains(sflat, `"headers"`) {
+		t.Fatalf("strict receipt must withhold body and headers: %s", sflat)
+	}
+}
